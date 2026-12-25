@@ -283,3 +283,29 @@ export const testHideWritesArmTheTrim = async tc => {
   })
   await clearDocument(tc.testName)
 }
+
+/**
+ * The same for few but large updates: page-hide writes count towards the
+ * byte budget that arms a trim, like those of a flush.
+ *
+ * @param {t.TestCase} tc
+ */
+export const testLargeHideWritesArmTheTrim = async tc => {
+  await clearDocument(tc.testName)
+  await withPageLifecycle(async fire => {
+    const doc = new Y.Doc()
+    const persistence = new IndexeddbPersistence(tc.testName, doc, { writeDebounceMs: 600_000, trimFullCompactBytes: 10_000 })
+    persistence._storeTimeout = 1e9 // only whether a trim is armed matters
+    await persistence.whenSynced
+    doc.getMap('m').set('k', 'a'.repeat(6_000))
+    fire('visibilitychange')
+    await Promise.all(persistence._unloadWrites)
+    t.assert(persistence._storeTimeoutId === null, 'within the budget no trim is due')
+    doc.getMap('m').set('k', 'b'.repeat(6_000))
+    fire('visibilitychange')
+    await Promise.all(persistence._unloadWrites)
+    t.assert(persistence._storeTimeoutId !== null, 'hide writes beyond the byte budget must arm the trim')
+    await persistence.destroy()
+  })
+  await clearDocument(tc.testName)
+}

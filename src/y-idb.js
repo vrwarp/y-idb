@@ -1310,20 +1310,10 @@ export class IndexeddbPersistence extends Observable {
       try {
         const { tx, requests, addError } = addBatch(this, () => db.transaction([updatesStoreName], 'readwrite'), batch)
         tx.oncomplete = () => {
-          this._dbsize += batch.length
-          advanceCursorPastOwnRows(this, requests)
-          // A page that was only hidden, or comes back from the back/forward
-          // cache, lives on. With a long `writeDebounceMs` these writes can
-          // be the only ones that ever commit rows, so they arm the trim as
-          // a flush commit does (see `_flush`); otherwise the store, and the
-          // memory it takes to load it, would grow without bound.
-          if (!this._destroyed && this._dbsize >= PREFERRED_TRIM_SIZE && this._storeTimeoutId === null) {
-            const backoff = Math.pow(2, Math.min(this._trimFailures, MAX_TRIM_BACKOFF_EXPONENT))
-            this._storeTimeoutId = setTimeout(() => {
-              this._storeTimeoutId = null
-              this._trim()
-            }, this._storeTimeout * backoff)
-          }
+          // Arms the trim too: a page that was only hidden, or comes back
+          // from the back/forward cache, lives on, and with a long
+          // `writeDebounceMs` these can be the only writes that ever commit.
+          this._onBatchCommitted(batch, requests)
           // Writes work again: end a failure episode, as a flush commit
           // does, instead of leaving updates that arrived meanwhile to a
           // backoff of up to MAX_RETRY_BACKOFF_MS.
@@ -1578,28 +1568,11 @@ export class IndexeddbPersistence extends Observable {
       tx.oncomplete = () => {
         concluded = true
         this._retryCount = 0
-        this._dbsize += batch.length
-        this._deltaBytes += batch.reduce((bytes, update) => bytes + update.byteLength, 0)
-        advanceCursorPastOwnRows(this, requests)
+        this._onBatchCommitted(batch, requests)
         this._writing = false
         this._flushPromise = null
         if (this._pendingUpdates.length > 0) {
           this._scheduleFlush()
-        }
-        // Schedule a compaction if none is pending yet. Don't reset a
-        // pending timer: under sustained writes that would postpone the trim
-        // indefinitely and let the store grow without bound. While trims
-        // keep failing (e.g. a QuotaExceededError at commit), back off
-        // instead of retrying after every flush: each attempt redoes the
-        // trim, re-reading and re-merging the rows written since the last
-        // committed trim (re-applying those other tabs wrote) or, for a
-        // full consolidation, re-encoding the whole doc.
-        if (!this._destroyed && (this._dbsize >= PREFERRED_TRIM_SIZE || deltaBytesExceeded(this)) && this._storeTimeoutId === null) {
-          const backoff = Math.pow(2, Math.min(this._trimFailures, MAX_TRIM_BACKOFF_EXPONENT))
-          this._storeTimeoutId = setTimeout(() => {
-            this._storeTimeoutId = null
-            this._trim()
-          }, this._storeTimeout * backoff)
         }
         onConcluded()
         resolve(undefined)
@@ -1639,6 +1612,33 @@ export class IndexeddbPersistence extends Observable {
     if (!concluded) {
       this._flushPromise = flushPromise
     }
+  }
+
+  /**
+   * Account for a batch of buffered updates that has committed, and arm a
+   * trim if the store is due for one and none is pending yet. Don't reset a
+   * pending timer: under sustained writes that would postpone the trim
+   * indefinitely and let the store grow without bound. While trims keep
+   * failing (e.g. a QuotaExceededError at commit), back off instead of
+   * retrying after every write: each attempt redoes the trim, re-reading and
+   * re-merging the rows written since the last committed trim (re-applying
+   * those other tabs wrote) or, for a full consolidation, re-encoding the
+   * whole doc.
+   *
+   * @param {Array<Uint8Array>} batch
+   * @param {Array<IDBRequest<IDBValidKey>>} requests See `addBatch`
+   */
+  _onBatchCommitted (batch, requests) {
+    this._dbsize += batch.length
+    this._deltaBytes += batch.reduce((bytes, update) => bytes + update.byteLength, 0)
+    advanceCursorPastOwnRows(this, requests)
+    if (this._destroyed || this._storeTimeoutId !== null) return
+    if (this._dbsize < PREFERRED_TRIM_SIZE && !deltaBytesExceeded(this)) return
+    const backoff = Math.pow(2, Math.min(this._trimFailures, MAX_TRIM_BACKOFF_EXPONENT))
+    this._storeTimeoutId = setTimeout(() => {
+      this._storeTimeoutId = null
+      this._trim()
+    }, this._storeTimeout * backoff)
   }
 
   /**
