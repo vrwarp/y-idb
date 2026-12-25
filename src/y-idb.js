@@ -26,6 +26,14 @@ export const MAX_SEGMENT_ROWS = 24
 export const MIN_FULL_COMPACT_BYTES = 1_048_576
 
 /**
+ * Maximum number of updates buffered in memory while they cannot be written
+ * (failing writes, a database that is still opening, a long debounce). An
+ * update beyond it merges the whole buffer into one (see
+ * `_mergePendingUpdates`).
+ */
+export const MAX_BUFFERED_UPDATES = 500
+
+/**
  * While trims keep failing, the trim a flush arms waits `_storeTimeout` *
  * 2^failures instead of `_storeTimeout`, with the exponent capped here:
  * at most 256 s (about 4 minutes) for the default 1 s timeout.
@@ -1129,6 +1137,7 @@ export class IndexeddbPersistence extends Observable {
     this._storeUpdate = (update, origin) => {
       if (origin !== this) {
         this._pendingUpdates.push(update)
+        if (this._pendingUpdates.length > MAX_BUFFERED_UPDATES) this._mergePendingUpdates()
         this._scheduleFlush()
       }
     }
@@ -1262,6 +1271,22 @@ export class IndexeddbPersistence extends Observable {
       }
       document.addEventListener('visibilitychange', this._visibilityListener)
     }
+  }
+
+  /**
+   * Replaces the buffered updates with one that holds all of them. An update
+   * that cannot be merged (e.g. an app transferred its buffer) is still in
+   * the doc, as is every other buffered one: buffer the doc's state instead.
+   */
+  _mergePendingUpdates () {
+    /** @type {Uint8Array} */
+    let merged
+    try {
+      merged = Y.mergeUpdates(this._pendingUpdates)
+    } catch (e) {
+      merged = Y.encodeStateAsUpdate(this.doc)
+    }
+    this._pendingUpdates = [merged]
   }
 
   _scheduleFlush () {
