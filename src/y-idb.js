@@ -62,6 +62,13 @@ const MIN_BACKLOG_COLLAPSE_BYTES = 262_144
 const QUEUED_UPDATE_OVERHEAD_BYTES = 300
 
 /**
+ * How many updates of a debounced batch are merged into one row. The time
+ * Y.mergeUpdates takes grows with the square of their number, so a long
+ * batch (e.g. a backlog after failed flushes) is merged in runs.
+ */
+const MERGE_RUN_LENGTH = 100
+
+/**
  * Byte length of the update Yjs encodes for an empty document: a state that
  * holds no content, so there is nothing worth writing.
  */
@@ -265,6 +272,34 @@ const setStoredBytesOnCommit = (idbPersistence, tx, baseBytes, deltaBytes) => {
     idbPersistence._baseBytes = baseBytes
     idbPersistence._deltaBytes = deltaBytes
   })
+}
+
+/**
+ * Merge the updates of a debounced batch, in place, into one per
+ * MERGE_RUN_LENGTH of them: every update left becomes a row, i.e. a request
+ * and a structured clone now, and a row to load later. In place, so that a
+ * failed attempt re-buffers the merged updates.
+ *
+ * A batch that cannot be merged is left as it is, for `addBatch` to deal
+ * with. That includes one holding a detached update (0 bytes, where the
+ * smallest valid update has EMPTY_UPDATE_BYTES): a merge must never drop it
+ * unnoticed.
+ *
+ * @param {Array<Uint8Array>} batch
+ */
+const mergeBatch = batch => {
+  if (batch.length < 2 || batch.some(update => update.byteLength === 0)) return
+  /** @type {Array<Uint8Array>} */
+  const merged = []
+  try {
+    for (let i = 0; i < batch.length; i += MERGE_RUN_LENGTH) {
+      const run = batch.slice(i, i + MERGE_RUN_LENGTH)
+      merged.push(run.length === 1 ? run[0] : Y.mergeUpdates(run))
+    }
+  } catch (e) {
+    return
+  }
+  batch.splice(0, batch.length, ...merged)
 }
 
 /**
@@ -1502,6 +1537,8 @@ export class IndexeddbPersistence extends Observable {
         resolve(undefined)
         return
       }
+      // Without a debounce the updates of one task still get a row each.
+      if (this.writeDebounceMs > 0) mergeBatch(batch)
       /**
        * @type {ReturnType<typeof addBatch>}
        */
