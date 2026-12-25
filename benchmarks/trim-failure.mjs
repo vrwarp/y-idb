@@ -59,6 +59,7 @@
  *        ("control,full,incremental")
  */
 import 'fake-indexeddb/auto'
+import './prune-fake-idb.mjs'
 import * as Y from 'yjs'
 import * as idb from 'lib0/indexeddb'
 import { performance } from 'node:perf_hooks'

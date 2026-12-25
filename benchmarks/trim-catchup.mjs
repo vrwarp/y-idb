@@ -39,6 +39,7 @@
  *      TRIM_LONG_EVENTS (600), TRIM_REPEATS (7), TRIM_SCENARIOS (aging,long)
  */
 import 'fake-indexeddb/auto'
+import './prune-fake-idb.mjs'
 import * as Y from 'yjs'
 import { performance } from 'node:perf_hooks'
 import {

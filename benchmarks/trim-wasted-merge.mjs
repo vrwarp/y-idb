@@ -44,6 +44,7 @@
  *        TRIM_SEGMENT_ROWS / TRIM_FULL_COMPACT_BYTES (provider trim options)
  */
 import 'fake-indexeddb/auto'
+import './prune-fake-idb.mjs'
 import * as Y from 'yjs'
 import { performance } from 'node:perf_hooks'
 import {

@@ -43,6 +43,7 @@
  *   FLUSH_FAIL_MODE=abort|runner
  */
 import 'fake-indexeddb/auto'
+import './prune-fake-idb.mjs'
 import * as Y from 'yjs'
 import { IndexeddbPersistence, clearDocument, readSnapshot } from '../src/y-idb.js'
 import { createSim, runSession, clientIdForSession } from './versicle-workload.mjs'
