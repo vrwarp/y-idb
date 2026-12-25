@@ -3,7 +3,7 @@
 import * as Y from 'yjs'
 import * as t from 'lib0/testing.js'
 import { isNode } from 'lib0/environment.js'
-import { clearDocument, writeSnapshot } from '../src/y-idb.js'
+import { clearDocument, readSnapshot, writeSnapshot } from '../src/y-idb.js'
 
 const CONTENT = 'some content'
 
@@ -116,5 +116,27 @@ export const testWriteSnapshotDoesNotCopyAnExactlySizedUpdate = async tc => {
     IDBObjectStore.prototype.add = add
   }
   t.assert(added.length === 1 && added[0] === update, 'the update itself is handed to add()')
+  await clearDocument(tc.testName)
+}
+
+/**
+ * Bug: a row that an earlier version stored as a view clones back as a view
+ * on the same large buffer, and readSnapshot returned it as is: a caller
+ * keeping a few bytes kept the whole buffer in memory.
+ *
+ * @param {t.TestCase} tc
+ */
+export const testReadSnapshotDoesNotPinTheLargerBufferOfAStoredRow = async tc => {
+  await clearDocument(tc.testName)
+  const update = createUpdate()
+  // creates the store layout; the row itself is replaced below
+  await writeSnapshot(tc.testName, update)
+  await rawRequest(tc.testName, store => {
+    store.clear()
+    return store.add(asViewOnLargerBuffer(update))
+  })
+  const rows = await rawRequest(tc.testName, store => store.getAll())
+  t.assert(rows.length === 1 && rows[0].buffer.byteLength > rows[0].byteLength, 'fixture row is a partial view')
+  assertExactCopy(await readSnapshot(tc.testName), update)
   await clearDocument(tc.testName)
 }

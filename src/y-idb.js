@@ -702,7 +702,10 @@ export const readSnapshot = (name, { transactionRunner } = {}) => {
         if (rows.length === 0) {
           resolve(null)
         } else if (rows.length === 1) {
-          resolve(rows[0])
+          // The merge below allocates its result to size, but a lone row that
+          // was stored as a view still sits on the whole buffer: do not make
+          // the caller retain that.
+          resolve(withOwnBuffer(rows[0]))
         } else {
           resolve(Y.mergeUpdates(rows))
         }
