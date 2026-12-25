@@ -1202,14 +1202,16 @@ export class IndexeddbPersistence extends Observable {
   /**
    * Re-buffer the content the doc held before this provider attached when
    * the hydration transaction will not commit it (failed, aborted, or cut
-   * short by teardown), ahead of the updates that build on it. Without it,
-   * rows written by this client cannot be applied on reload. No-op once the
-   * initial state is committed or already re-buffered.
+   * short by teardown). Without it, rows written by this client cannot be
+   * applied on reload. The whole doc state (which includes updates parked in
+   * doc.store.pendingStructs / pendingDs) covers every buffered update, so it
+   * replaces them. No-op once the initial state is committed or already
+   * re-buffered.
    */
   _requeueInitialState () {
     if (!this._initialStatePending) return
     this._initialStatePending = false
-    this._pendingUpdates.unshift(Y.encodeStateAsUpdate(this.doc))
+    this._pendingUpdates = [Y.encodeStateAsUpdate(this.doc)]
   }
 
   /**
