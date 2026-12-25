@@ -149,3 +149,46 @@ export const testHideWritesAgainAfterRunnerDroppedOne = async tc => {
   })
   await clearDocument(tc.testName)
 }
+
+/**
+ * A page-hide write takes over the batch of a flush queued in a busy runner.
+ * That flush's work stays queued until the runner gets to it, and used to
+ * keep every update of the batch alive although they had been written: one
+ * more batch per pagehide of a page that comes back (back/forward cache).
+ *
+ * @param {t.TestCase} tc
+ */
+export const testQueuedFlushReleasesBatchTakenOverByPageHide = async tc => {
+  await clearDocument(tc.testName)
+  await withPageLifecycle(async fire => {
+    const lock = createRunner()
+    const doc = new Y.Doc()
+    const persistence = new IndexeddbPersistence(tc.testName, doc, { transactionRunner: lock.runner })
+    await persistence.whenSynced
+    await persistence.flush()
+    lock.busy = true
+    doc.getArray('t').push(['edit'])
+    await promise.wait(0)
+    t.compare(lock.queue.length, 1, 'precondition: the flush waits for the runner')
+    const take = /** @type {any} */ (persistence._takeQueuedFlush)
+    /** @type {Array<Uint8Array>} */
+    let batch = []
+    let taken = 0
+    // The very array the queued work closes over.
+    // @ts-ignore
+    persistence._takeQueuedFlush = () => {
+      batch = take()
+      taken = batch.length
+      return batch
+    }
+    fire('pagehide')
+    t.compare(taken, 1, 'precondition: the page-hide write took the batch over')
+    t.compare(batch.length, 0, 'the queued flush must not keep the updates it no longer writes')
+    await Promise.all(persistence._unloadWrites)
+    t.compareArrays(await readPersisted(tc.testName), ['edit'])
+    lock.drain()
+    await persistence.destroy()
+    t.compareArrays(await readPersisted(tc.testName), ['edit'])
+  })
+  await clearDocument(tc.testName)
+}

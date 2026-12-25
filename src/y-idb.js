@@ -1160,7 +1160,12 @@ export class IndexeddbPersistence extends Observable {
         // out of the buffer, and it never runs once the page is gone: write
         // that batch here, ahead of the updates that build on it. (On a
         // destroyed instance, destroy() waits for that flush instead.)
-        this._pendingUpdates = this._takeQueuedFlush().concat(this._pendingUpdates)
+        const queued = this._takeQueuedFlush()
+        this._pendingUpdates = queued.concat(this._pendingUpdates)
+        // The flush's work still sits in the runner's queue and closes over
+        // this array. It never reads it again, but would keep the updates
+        // alive, long after they are written, until the runner gets to it.
+        queued.length = 0
       }
       if (this._pendingUpdates.length === 0) {
         return Promise.resolve()
