@@ -755,6 +755,10 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
             // does not, the exact check on the merged row below decides.
             const tailBytes = tail.reduce((bytes, row) => bytes + row.v.byteLength, 0)
             if (trimState.segBytes + tailBytes >= budget) {
+              // Every exit to a full consolidation releases the rows first:
+              // it encodes a row as large as the document, and holding a
+              // tail of at least the budget next to it only raises the peak.
+              tail.length = 0
               return fullConsolidation()
             }
             /** @type {Uint8Array} */
@@ -765,10 +769,12 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
               // A corrupted row cannot be merged — fall back to a full
               // consolidation, which encodes the (valid) in-memory state
               // and deletes the bad row.
+              tail.length = 0
               return fullConsolidation()
             }
             const segBytes = trimState.segBytes + merged.byteLength
             if (segBytes >= budget) {
+              tail.length = 0
               return fullConsolidation()
             }
             return rtop(updatesStore.add(merged))
