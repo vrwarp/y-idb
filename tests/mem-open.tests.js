@@ -81,3 +81,47 @@ export const testConnectionStillClosesOnVersionChange = async tc => {
   t.assert(!blocked, 'the open provider must not block the deletion')
   await persistence.destroy()
 }
+
+/**
+ * Once the database could not be opened nothing can ever write an update, so
+ * the provider must neither keep the ones it buffered nor collect more: the
+ * buffer used to grow with every edit until destroy(). The failure is still
+ * reported, and flush() still rejects instead of claiming a write.
+ *
+ * @param {t.TestCase} tc
+ */
+export const testFailedOpenStopsBufferingUpdates = async tc => {
+  const factory = /** @type {any} */ (indexedDB)
+  const hadOwnOpen = Object.prototype.hasOwnProperty.call(factory, 'open')
+  const realOpen = factory.open
+  /** @type {any} */
+  const request = {}
+  factory.open = () => request
+  const doc = new Y.Doc()
+  /** @type {IndexeddbPersistence} */
+  let persistence
+  try {
+    persistence = new IndexeddbPersistence(tc.testName, doc)
+  } finally {
+    if (hadOwnOpen) {
+      factory.open = realOpen
+    } else {
+      delete factory.open
+    }
+  }
+  const text = doc.getText('t')
+  text.insert(0, 'a')
+  t.compare(persistence._pendingUpdates.length, 1, 'updates are buffered while the database opens')
+  const failed = new Promise(resolve => persistence.on('error', resolve))
+  request.error = new DOMException('no backing store', 'UnknownError')
+  request.onerror({ target: request })
+  t.assert(await failed === request.error, 'the failure is reported with its own DOMException')
+  t.compare(persistence._pendingUpdates.length, 0, 'the updates nothing can write are dropped')
+  for (let i = 0; i < 10; i++) text.insert(0, 'b')
+  t.compare(persistence._pendingUpdates.length, 0, 'later updates are not collected')
+  t.compare(text.length, 11, 'the document keeps its content')
+  let rejected = false
+  await persistence.flush().catch(() => { rejected = true })
+  t.assert(rejected, 'flush() must not claim that the edits were saved')
+  await persistence.destroy()
+}
