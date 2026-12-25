@@ -23,11 +23,11 @@
  * oncomplete/onerror closures and its never-cleared rollback log — so every
  * session's provider and Y.Doc would stay reachable for the whole run.
  * Browsers release finished transactions, and so does this bench: it drops
- * them from that list before each new transaction (fake-indexeddb is pinned
- * to 6.2.5 for it). Without that, the retained heap grew with sessions x
- * document size (6.5 GB at 240 sessions; a 4 GB heap OOMs near 190) and the
- * major-GC pauses landed inside the timed samples: at 240 sessions hydration
- * read 994 ms instead of 394 ms (growth 72 vs 28 ms per 1k events) and
+ * them from that list before each new transaction (./prune-fake-idb.mjs).
+ * Without that, the retained heap grew with sessions x document size (6.5 GB
+ * at 240 sessions; a 4 GB heap OOMs near 190) and the major-GC pauses landed
+ * inside the timed samples: at 240 sessions hydration read 994 ms instead of
+ * 394 ms (growth 72 vs 28 ms per 1k events) and
  * readSnapshot 293 instead of 154 ms (medians of 5 interleaved runs). Figures
  * taken before the prune carry that inflation — e.g. y-cinder's
  * docs/performance.md "hydration on every boot grew 37 ms → 1,004 ms" is
@@ -44,7 +44,7 @@
  * (AGING_JSON=1 prints the epochs and summary as one JSON object instead.)
  */
 import 'fake-indexeddb/auto'
-import FDBDatabase from 'fake-indexeddb/lib/FDBDatabase'
+import './prune-fake-idb.mjs'
 import * as Y from 'yjs'
 import { performance, PerformanceObserver } from 'node:perf_hooks'
 import {
@@ -62,21 +62,6 @@ const JSON_OUT = Boolean(process.env.AGING_JSON)
 
 const fmtBytes = (n) => n >= 1048576 ? (n / 1048576).toFixed(2) + ' MB' : n >= 1024 ? (n / 1024).toFixed(1) + ' KB' : n + ' B'
 const fmtMs = (n) => n >= 100 ? n.toFixed(0) + ' ms' : n.toFixed(2) + ' ms'
-
-// Release finished IDBTransactions like browsers do (see the header): drop
-// them from fake-indexeddb's internal list before each new transaction is
-// queued. Only 'finished' ones go — its scheduler, closeConnection and the
-// versionchange checks still need every unfinished transaction listed. This
-// relies on fake-indexeddb internals (pinned to 6.2.5); without them nothing
-// is pruned and harnessTx reports null.
-const fakeTransaction = FDBDatabase.prototype.transaction
-FDBDatabase.prototype.transaction = function (...args) {
-  const raw = /** @type {any} */ (this)._rawDatabase
-  if (raw && Array.isArray(raw.transactions)) {
-    raw.transactions = raw.transactions.filter(tx => tx._state !== 'finished')
-  }
-  return fakeTransaction.apply(this, args)
-}
 
 /** Reads raw row stats (keyed sizes) straight out of the updates store. */
 const dbRowStats = async () => {
@@ -239,6 +224,7 @@ const main = async () => {
         trimWritten: lastTrim ? lastTrim.writtenBytes : 0,
         rows: rows.count,
         dbBytes: rows.totalBytes,
+        snapBytes: rows.largestBytes,
         readSnapshotMs,
         items: stats.items,
         deletedItems: stats.deletedItems,
