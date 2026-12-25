@@ -345,12 +345,15 @@ const applyStoredUpdates = (idbPersistence, rows) => {
     Y.transact(doc, () => {
       // Registered in here so it fires for the next transaction, not this one.
       if (detached) doc.on('beforeTransaction', reattach)
-      rows.forEach(val => {
+      rows.forEach((val, i) => {
         try {
           Y.applyUpdate(doc, val)
         } catch (err) {
           errors.push(err)
         }
+        // Release each row once it is applied: keeping them all until the
+        // load is integrated holds the raw database next to the decoded doc.
+        rows[i] = /** @type {any} */ (null)
       })
     }, idbPersistence, false)
   } finally {
