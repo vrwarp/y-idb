@@ -273,6 +273,13 @@ const emitIsolated = (observable, name, args) => {
 const updateListeners = doc => doc._observers instanceof Map ? doc._observers.get('update') : undefined
 
 /**
+ * @param {Uint8Array} a
+ * @param {Uint8Array|null} b
+ * @return {boolean}
+ */
+const equalBytes = (a, b) => a === b || (b !== null && a.length === b.length && a.every((byte, i) => byte === b[i]))
+
+/**
  * Apply rows read from the updates store. They are applied with origin ===
  * idbPersistence, so _storeUpdate does not write them back.
  *
@@ -290,6 +297,9 @@ const updateListeners = doc => doc._observers instanceof Map ? doc._observers.ge
  * transaction — under our origin. Queue the parked bytes first (Yjs keeps
  * them V2-encoded; Y.convertUpdateFormatV2ToV1 is exported from yjs 13.5.23
  * on, hence the peer floor) so everything the load integrates is persisted.
+ * Bytes that are already buffered or stored are not queued again: a parked
+ * update whose dependency never arrives would otherwise add another copy of
+ * itself to the database on every load.
  *
  * Yjs encodes an update for every transaction while the doc has an 'update'
  * listener. For this transaction that update is as large as everything
@@ -305,11 +315,14 @@ const updateListeners = doc => doc._observers instanceof Map ? doc._observers.ge
  */
 const applyStoredUpdates = (idbPersistence, rows) => {
   const doc = idbPersistence.doc
-  const { pendingStructs, pendingDs } = doc.store
-  if (rows.length > 0 && (pendingStructs || pendingDs)) {
-    if (pendingStructs) idbPersistence._pendingUpdates.push(Y.convertUpdateFormatV2ToV1(pendingStructs.update))
-    if (pendingDs) idbPersistence._pendingUpdates.push(Y.convertUpdateFormatV2ToV1(pendingDs))
-    idbPersistence._scheduleFlush()
+  const hasRows = rows.length > 0
+  if (hasRows) {
+    const { pendingStructs, pendingDs } = doc.store
+    const queueStructs = pendingStructs && !equalBytes(pendingStructs.update, idbPersistence._savedPendingStructs)
+    const queueDs = pendingDs && !equalBytes(pendingDs, idbPersistence._savedPendingDs)
+    if (queueStructs) idbPersistence._pendingUpdates.push(Y.convertUpdateFormatV2ToV1(pendingStructs.update))
+    if (queueDs) idbPersistence._pendingUpdates.push(Y.convertUpdateFormatV2ToV1(pendingDs))
+    if (queueStructs || queueDs) idbPersistence._scheduleFlush()
   }
   const storeUpdate = idbPersistence._storeUpdate
   const listeners = updateListeners(doc)
@@ -346,6 +359,13 @@ const applyStoredUpdates = (idbPersistence, rows) => {
         // load is integrated holds the raw database next to the decoded doc.
         rows[i] = /** @type {any} */ (null)
       })
+      // What is parked now came from the rows or was queued above. Recorded
+      // in here: observers, which may park more, only run after this.
+      if (hasRows) {
+        const { pendingStructs, pendingDs } = doc.store
+        idbPersistence._savedPendingStructs = pendingStructs && pendingStructs.update
+        idbPersistence._savedPendingDs = pendingDs
+      }
     }, idbPersistence, false)
   } finally {
     reattach()
@@ -866,6 +886,16 @@ export class IndexeddbPersistence extends Observable {
      * consolidation that deletes it.
      */
     this._hasCorruptRows = false
+    /**
+     * The doc's parked updates (store.pendingStructs.update / pendingDs) as
+     * of the last load: buffered or stored already (see applyStoredUpdates).
+     * @type {Uint8Array|null}
+     */
+    this._savedPendingStructs = null
+    /**
+     * @type {Uint8Array|null}
+     */
+    this._savedPendingDs = null
     this._trimSegmentRows = trimSegmentRows
     this._trimFullCompactBytes = trimFullCompactBytes
     this._destroyed = false
