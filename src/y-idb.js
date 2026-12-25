@@ -840,6 +840,11 @@ export class IndexeddbPersistence extends Observable {
      */
     this._flushPromise = null
     /**
+     * The drain loop shared by concurrent flush() calls, while it runs.
+     * @type {Promise<void>|null}
+     */
+    this._drainPromise = null
+    /**
      * Set while a flush waits for the transactionRunner to start its work:
      * concludes that attempt and returns its batch, so the work opens no
      * transaction once it runs. The page-hide write takes the batch over
@@ -1441,13 +1446,31 @@ export class IndexeddbPersistence extends Observable {
    * persistent failure it keeps retrying, so callers that need a bound
    * should race it against a deadline.
    *
+   * Concurrent calls share one drain loop (and its backoff) instead of each
+   * polling with timers of their own, which would pile up while writes fail.
+   *
    * A debounce timer that is already scheduled is left to fire: its
    * `_flush()` no-ops once the queue has been drained here, or while a
    * backoff retry is armed.
    *
    * @return {Promise<void>}
    */
-  async flush () {
+  flush () {
+    if (this._drainPromise === null) {
+      this._drainPromise = this._drain().catch(err => {
+        this._drainPromise = null
+        throw err
+      })
+    }
+    return this._drainPromise
+  }
+
+  /**
+   * The loop behind flush(); at most one runs at a time.
+   *
+   * @return {Promise<void>}
+   */
+  async _drain () {
     await this._db
     let exhaustedFailures = 0
     /**
@@ -1482,7 +1505,12 @@ export class IndexeddbPersistence extends Observable {
         await Promise.all(this._unloadWrites)
         continue
       }
-      if (this._destroyed || this._pendingUpdates.length === 0) return
+      if (this._destroyed || this._pendingUpdates.length === 0) {
+        // Cleared in the same tick as the check: a flush() for an update
+        // buffered from here on must start a new loop, not join this one.
+        this._drainPromise = null
+        return
+      }
       if (this._retryTimeoutId !== null) {
         if (this._retryCount <= this._maxRetries) {
           // A backoff retry is armed (see `_onFlushFailed`) — wait for its
