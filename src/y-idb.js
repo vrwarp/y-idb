@@ -1418,11 +1418,15 @@ export class IndexeddbPersistence extends Observable {
    * short by teardown), ahead of the updates that build on it. Without it,
    * rows written by this client cannot be applied on reload. No-op once the
    * initial state is committed or already re-buffered.
+   *
+   * The state is encoded now, so it covers every update already buffered: it
+   * replaces them instead of being held, and stored, next to a second copy
+   * of their content.
    */
   _requeueInitialState () {
     if (!this._initialStatePending) return
     this._initialStatePending = false
-    this._pendingUpdates.unshift(Y.encodeStateAsUpdate(this.doc))
+    this._pendingUpdates = [Y.encodeStateAsUpdate(this.doc)]
   }
 
   /**

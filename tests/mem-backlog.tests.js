@@ -147,3 +147,42 @@ export const testSmallBacklogIsKept = async tc => {
     await provider.destroy()
   }
 }
+
+/**
+ * When hydration fails, the initial state is encoded from the doc as it is
+ * then, so it already holds the edits buffered meanwhile: they must not stay
+ * queued (and be stored) next to it.
+ *
+ * @param {t.TestCase} tc
+ */
+export const testRequeuedInitialStateReplacesTheUpdatesItCovers = async tc => {
+  await clearDocument(tc.testName)
+  const doc = new Y.Doc()
+  const arr = doc.getArray('a')
+  arr.push(['initial'])
+  let fail = true
+  const provider = new IndexeddbPersistence(tc.testName, doc, {
+    transactionRunner: async work => {
+      if (fail) throw new Error('hydration fails')
+      return work()
+    }
+  })
+  try {
+    /** @type {Promise<Array<Uint8Array>>} */
+    const hydrationFailed = new Promise(resolve => {
+      provider.once('error', () => resolve(provider._pendingUpdates.slice()))
+    })
+    for (let i = 0; i < 20; i++) arr.push([`edit ${i}`])
+    const queue = await hydrationFailed
+    fail = false
+    t.assert(queue.length === 1, `only the initial state must be queued (got ${queue.length} updates)`)
+    // An edit made after the state was encoded is still written after it.
+    arr.push(['later'])
+    await provider.flush()
+    const reloaded = await reload(tc.testName)
+    t.compareArrays(reloaded.getArray('a').toArray(), arr.toArray())
+  } finally {
+    fail = false
+    await provider.destroy()
+  }
+}
