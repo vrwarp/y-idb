@@ -2,8 +2,8 @@
 /**
  * y-idb trim benchmark: tail merge wasted before a full consolidation
  *
- * The incremental trim in `_storeState` reads the tail (getAllKeys + getAll
- * over (lastSegKey, inf)) and runs `Y.mergeUpdates` over it BEFORE checking
+ * The incremental trim in `_storeState` reads the tail (getAll over
+ * (lastSegKey, inf)) and runs `Y.mergeUpdates` over it BEFORE checking
  * whether the trim must consolidate fully (segRows + 1 >= trimSegmentRows,
  * or segBytes + merged >= max(trimFullCompactBytes, baseBytes)). When the
  * check fires, `fullConsolidation()` re-encodes the whole doc and the merge
@@ -15,7 +15,7 @@
  * real provider on fake-indexeddb and instruments every trim:
  *
  *  - deterministic counters taken INSIDE storeState(): tail reads
- *    (getAllKeys requests), tail rows/bytes returned by the tail getAll, and
+ *    (getAll requests over (lastSegKey, inf)), tail rows/bytes returned by the tail getAll, and
  *    the strings Yjs decodes after the tail read was issued
  *    (TextDecoder.prototype.decode calls/bytes). Nothing else in a trim
  *    decodes after that point (fullConsolidation only encodes), so non-zero
@@ -76,8 +76,7 @@ const median = (xs) => {
 const probe = {
   active: false,
   tailIssued: false,
-  expectTailValues: false,
-  getAllKeys: 0,
+  tailReads: 0,
   tailRows: 0,
   tailBytes: 0,
   decodes: 0,
@@ -88,8 +87,7 @@ const probe = {
     Object.assign(probe, {
       active: true,
       tailIssued: false,
-      expectTailValues: false,
-      getAllKeys: 0,
+      tailReads: 0,
       tailRows: 0,
       tailBytes: 0,
       decodes: 0,
@@ -114,26 +112,16 @@ for (const m of ['get', 'count', 'openKeyCursor', 'delete', 'put']) {
     return probe.active ? stamp(req) : req
   }
 }
-const origGetAllKeys = storeProto.getAllKeys
-storeProto.getAllKeys = function (...args) {
-  const req = origGetAllKeys.apply(this, args)
-  if (probe.active) {
-    // getAllKeysValues() (the incremental trim's tail read) is the only
-    // getAllKeys caller in a trim; its getAll is issued right after.
-    probe.getAllKeys++
-    probe.tailIssued = true
-    probe.expectTailValues = true
-    stamp(req)
-  }
-  return req
-}
 const origGetAll = storeProto.getAll
 storeProto.getAll = function (...args) {
   const req = origGetAll.apply(this, args)
   if (probe.active) {
     stamp(req)
-    if (probe.expectTailValues) {
-      probe.expectTailValues = false
+    // The incremental trim's tail read, over (lastSegKey, inf), is the only
+    // getAll with an open lower bound in a trim.
+    if (args[0] instanceof IDBKeyRange && args[0].lowerOpen) {
+      probe.tailReads++
+      probe.tailIssued = true
       req.addEventListener('success', () => {
         for (const v of req.result) {
           probe.tailRows++
@@ -206,7 +194,7 @@ const instrumentedTrim = async (provider, doc, label) => {
     mode: full ? 'full' : 'delta',
     trigger: 'delta',
     segRows: inputs.segRows ?? 0,
-    getAllKeys: probe.getAllKeys,
+    tailReads: probe.tailReads,
     tailRows: probe.tailRows,
     tailBytes: probe.tailBytes,
     decodes: probe.decodes,
@@ -287,7 +275,7 @@ const printTable = (rows) => {
   rows.forEach((r, i) => {
     const share = r.mode === 'full' && r.mergeMs > 0 ? (100 * r.mergeMs / (r.mergeMs + r.encodeMs)).toFixed(0) + '%' : '-'
     console.log([
-      i + 1, r.label, r.session, r.mode, r.trigger, r.segRows, r.getAllKeys, r.tailRows, fmtBytes(r.tailBytes),
+      i + 1, r.label, r.session, r.mode, r.trigger, r.segRows, r.tailReads, r.tailRows, fmtBytes(r.tailBytes),
       r.mergedBytes ? fmtBytes(r.mergedBytes) : '-', r.budget ? fmtBytes(r.budget) : '-',
       `${r.decodes} (${fmtBytes(r.decodedBytes)})`,
       r.mergeMs ? fmtMs(r.mergeMs) : '-', r.encodeMs ? fmtMs(r.encodeMs) : '-', share,

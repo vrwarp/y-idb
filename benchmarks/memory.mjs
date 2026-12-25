@@ -1,447 +1,291 @@
 /* eslint-env browser */
 /**
- * y-idb memory benchmark: what the provider holds, at its peak and afterwards
+ * y-idb memory benchmark: what the provider keeps alive
  *
- * Drives one seeded document through the provider's memory-sensitive paths
- * and reports, per phase, how many bytes of update data are alive:
+ * Four scenarios, each run with the REAL IndexeddbPersistence provider on
+ * fake-indexeddb. "Retained" is V8 heapUsed + arrayBuffers after a forced
+ * full GC, always reported as a difference that leaves out the Y.Doc and the
+ * database (fake-indexeddb keeps its rows in this same process):
  *
- *  - hydrate:    `new IndexeddbPersistence(...)` -> whenSynced on a database
- *                holding one base row plus many small rows
- *  - flush:      small edits, flushed in batches
- *  - trim-delta: a storeState(provider, false) that folds a tail of rows
- *  - trim-full:  a storeState(provider) that re-encodes the document
- *  - backlog:    a long episode in which the transactionRunner rejects every
- *                write, then the flush that recovers from it
- *  - reattach:   a filled doc attached to a database that already holds its
- *                state, several times over (rows it adds are loaded, and
- *                merged, by every later hydration)
- *  - snapshot:   readSnapshot() on a database of many rows
- *  - destroy:    provider churn; what survives destroy() while the doc lives
+ *  a) backlog:   BACKLOG_EDITS one-character edits while every write fails.
+ *                Retained = doc with provider - same doc without one. Then
+ *                the writes recover: rows the backlog was written as.
+ *  b) hydration: load a database of HYDRATION_ROWS rows. Live memory above
+ *                the pre-load baseline when the load transaction starts
+ *                (raw rows), when all rows are integrated (the peak: raw rows
+ *                still referenced + decoded doc) and once synced (the doc).
+ *  c) destroyed: the app keeps DESTROYED_PROVIDERS destroyed providers.
+ *                Retained = what dropping them releases while their docs stay
+ *                alive; once for providers that worked, once for providers
+ *                whose database never opened.
+ *  d) re-attach: a doc preloaded from elsewhere (e.g. a server) with content
+ *                the database already has is attached REATTACHES times.
+ *                Database bytes afterwards; no GC involved, deterministic.
  *
- * Columns:
- *  - peak:       highest live ArrayBuffer bytes seen during the phase, over
- *                the level at its start
- *  - retained:   the same once the phase is over and idle
- *  - heap:       JS heap growth over the phase, idle to idle. It includes the
- *                document the phase built and the harness's own bookkeeping,
- *                so compare it between two libraries, don't read it alone
- *  - read / maxRead: bytes getAll() returned, in total and by the largest
- *                single request (each result is in memory all at once)
- *  - added / rows: bytes and rows passed to add()
+ * a, b and d reload or compare the content, so a memory saving that loses
+ * updates fails the benchmark.
  *
- * Why the figures can be trusted:
- *  - every sample is taken right after a forced full GC, so garbage does not
- *    count and GC timing does not show. Samples are taken where the library
- *    holds the most: when a getAll() result arrives, at every document
- *    update applied from it, when a large row is handed to add(), and when a
- *    transaction ends. A copy that is made and dropped between two samples
- *    is not seen, so a peak is a lower bound.
- *  - fake-indexeddb keeps its rows on the same heap. The harness tracks the
- *    buffers of stored rows and subtracts those still alive, including the
- *    deleted ones its rollback log holds. Finished transactions, which
- *    browsers release and fake-indexeddb does not, are dropped (as in
- *    ./aging.mjs; this relies on the pinned 6.2.5).
- *  - the workload is seeded and `setTimeout` is a virtual clock (as in
- *    ./flush-failure.mjs), so row and byte counts are exact from run to run.
- *    Live bytes repeat to within about a KB.
- *  - after the last phase a fresh doc is loaded and compared with the live
- *    one: a library that saves memory by losing data fails the run.
- *
- * The library is loaded from MEMORY_LIB, so the same file measures two
- * versions. Only exported functions are used, plus `_storeTimeout` (to keep
- * automatic trims out of the other phases) and `db` (for a WeakRef).
+ * fake-indexeddb never releases finished transactions (see aging.mjs), whose
+ * closures reference the providers; browsers do. They are dropped before
+ * each measurement.
  *
  * Run with: npm run bench:memory
- *   MEMORY_LIB=/path/to/other/checkout/src/y-idb.js   library to measure
- *                      (default ../src/y-idb.js; relative to this file)
- *   MEMORY_SCALE=1     multiplies the number of edits
- *   MEMORY_JSON=1      print one JSON object instead
+ * (MEMORY_JSON=1 prints one JSON object instead. Without --expose-gc, the
+ * retained figures of a-c include garbage and mean little.)
  */
 import 'fake-indexeddb/auto'
 import FDBDatabase from 'fake-indexeddb/lib/FDBDatabase'
 import * as Y from 'yjs'
+import { performance } from 'node:perf_hooks'
+import { IndexeddbPersistence, clearDocument } from '../src/y-idb.js'
 
-const LIB = process.env.MEMORY_LIB || '../src/y-idb.js'
-const SCALE = Number(process.env.MEMORY_SCALE || 1)
+const BACKLOG_EDITS = 20_000
+const HYDRATION_ROWS = 3_000
+const HYDRATION_ROW_CHARS = 8_192
+const DESTROYED_PROVIDERS = 50
+const DESTROYED_EDITS = 200
+const REATTACHES = 20
 const JSON_OUT = Boolean(process.env.MEMORY_JSON)
-const SEED = 20260820
-const DB = 'y-idb-memory-bench'
-// Rows at least this large are worth a (few ms) GC when they reach add().
-const LARGE_ROW_BYTES = 4096
+const HAS_GC = typeof globalThis.gc === 'function'
 
-const scaled = (n) => Math.max(1, Math.round(n * SCALE))
-const fmtBytes = (n) => Math.abs(n) >= 1048576 ? (n / 1048576).toFixed(2) + ' MB' : (n / 1024).toFixed(1) + ' KB'
+const fmtBytes = (n) => Math.abs(n) >= 1048576 ? (n / 1048576).toFixed(2) + ' MB' : Math.abs(n) >= 1024 ? (n / 1024).toFixed(1) + ' KB' : Math.round(n) + ' B'
 
-// One GC thread: buffers are freed before gc() returns, and a busy machine
-// does not stall it. Node has to be launched with these flags: turning
-// --single-threaded-gc on from here crashes Node 20 if V8 has already started
-// a concurrent mark.
-const GC_FLAGS = ['--expose-gc', '--single-threaded-gc']
-if (!GC_FLAGS.every(flag => process.execArgv.includes(flag))) {
-  console.error(`Run this with: npm run bench:memory (node ${GC_FLAGS.join(' ')} benchmarks/memory.mjs)`)
-  process.exit(1)
-}
-const gc = globalThis.gc
-
-// --- Virtual clock (see ./flush-failure.mjs) --------------------------------
-const realSetImmediate = globalThis.setImmediate
-const clock = { now: 0, seq: 0, timers: new Map() }
-globalThis.setTimeout = (fn, ms = 0, ...args) => {
-  const id = ++clock.seq
-  clock.timers.set(id, { at: clock.now + Math.max(0, Number(ms) || 0), fn, args })
-  return id
-}
-globalThis.clearTimeout = (id) => { clock.timers.delete(id) }
-
-// --- Window listeners -------------------------------------------------------
-// Node has no global event target. Counting registrations shows listeners
-// that outlive their provider; installed before the library is loaded.
-/** @type {Map<string, Set<any>>} */
-const listeners = new Map()
-globalThis.addEventListener = (type, fn) => {
-  if (!listeners.has(type)) listeners.set(type, new Set())
-  listeners.get(type).add(fn)
-}
-globalThis.removeEventListener = (type, fn) => { listeners.get(type)?.delete(fn) }
-const listenerCount = () => [...listeners.values()].reduce((n, fns) => n + fns.size, 0)
-
-// --- Live-byte accounting ---------------------------------------------------
-/** Buffers fake-indexeddb stores rows in. @type {Set<WeakRef<ArrayBuffer>>} */
-const storedBuffers = new Set()
-const storedBytes = () => {
-  let bytes = 0
-  for (const ref of storedBuffers) {
-    const buffer = ref.deref()
-    if (buffer === undefined) storedBuffers.delete(ref)
-    else bytes += buffer.byteLength
-  }
-  return bytes
-}
-/** Live ArrayBuffer bytes that are not fake-indexeddb's stored rows. */
-const liveBytes = () => {
-  gc()
-  return process.memoryUsage().arrayBuffers - storedBytes()
-}
-
-let sampling = false
-let peak = -Infinity
-let movedSinceSample = 0
-const sample = () => {
-  movedSinceSample = 0
-  if (sampling) peak = Math.max(peak, liveBytes())
-}
-/** Sample unless hardly any row data moved since the last one (a GC costs ms). */
-const sampleIfMoved = () => { if (movedSinceSample >= LARGE_ROW_BYTES) sample() }
-const counters = { read: 0, maxRead: 0, added: 0, rows: 0 }
-
-// --- IndexedDB instrumentation ----------------------------------------------
-let openTx = 0
-const pruneFinished = (raw) => {
-  if (raw && Array.isArray(raw.transactions)) {
-    raw.transactions = raw.transactions.filter(tx => tx._state !== 'finished')
-  }
-}
-/** @type {any} */
-let rawDatabase = null
-const origTransaction = FDBDatabase.prototype.transaction
+// Remember every fake-indexeddb database, to release its finished
+// transactions before measuring (internals; pinned to 6.2.5).
+const rawDatabases = new Set()
+const fakeTransaction = FDBDatabase.prototype.transaction
 FDBDatabase.prototype.transaction = function (...args) {
-  rawDatabase = /** @type {any} */ (this)._rawDatabase
-  pruneFinished(rawDatabase)
-  const tx = origTransaction.apply(this, args)
-  openTx++
-  const done = () => { openTx--; sampleIfMoved() }
-  tx.addEventListener('complete', done)
-  tx.addEventListener('abort', done)
-  return tx
-}
-const origAdd = IDBObjectStore.prototype.add
-IDBObjectStore.prototype.add = function (value, key) {
-  const bytes = (value && value.byteLength) || 0
-  counters.rows++
-  counters.added += bytes
-  movedSinceSample += bytes
-  if (bytes >= LARGE_ROW_BYTES) sample()
-  const request = origAdd.call(this, value, key)
-  const raw = /** @type {any} */ (this)._rawObjectStore
-  request.addEventListener('success', () => {
-    const record = raw.records.get(request.result)
-    if (record && record.value.buffer) storedBuffers.add(new WeakRef(record.value.buffer))
-  })
-  return request
-}
-const origGetAll = IDBObjectStore.prototype.getAll
-IDBObjectStore.prototype.getAll = function (...args) {
-  const request = origGetAll.apply(this, args)
-  request.addEventListener('success', () => {
-    const bytes = request.result.reduce((n, row) => n + (row.byteLength || 0), 0)
-    counters.read += bytes
-    counters.maxRead = Math.max(counters.maxRead, bytes)
-    movedSinceSample += bytes
-    sampleIfMoved()
-  })
-  return request
+  const raw = /** @type {any} */ (this)._rawDatabase
+  if (raw && Array.isArray(raw.transactions)) rawDatabases.add(raw)
+  return fakeTransaction.apply(this, args)
 }
 
-// --- Driver -----------------------------------------------------------------
-const tick = () => new Promise(resolve => realSetImmediate(resolve))
-/** Let real (setImmediate-scheduled) IndexedDB work finish. */
-const settle = async () => {
-  let idle = 0
-  while (idle < 3) {
-    await tick()
-    idle = openTx === 0 ? idle + 1 : 0
+const tick = () => new Promise(resolve => setImmediate(resolve))
+
+/** Live bytes right now; callable from inside a Yjs event. */
+const liveBytesSync = () => {
+  if (HAS_GC) {
+    // Twice: ArrayBuffers freed by one collection are only accounted for at
+    // the next.
+    globalThis.gc()
+    globalThis.gc()
   }
+  const { heapUsed, arrayBuffers } = process.memoryUsage()
+  return heapUsed + arrayBuffers
 }
-/** Fires the earliest virtual timer due by `until`; false if there is none. */
-const fireNextTimer = (until) => {
-  let nextId = null
-  let next = null
-  for (const [id, timer] of clock.timers) {
-    if (timer.at <= until && (next === null || timer.at < next.at)) {
-      nextId = id
-      next = timer
-    }
-  }
-  if (next === null) return false
-  clock.timers.delete(nextId)
-  clock.now = Math.max(clock.now, next.at)
-  next.fn(...next.args)
-  return true
-}
-/** Advance simulated time by `ms`, firing due timers in order. */
-const advanceBy = async (ms) => {
-  const until = clock.now + ms
-  do { await settle() } while (fireNextTimer(until))
-  clock.now = until
-}
-/** Run simulated time forward until `p` settles; resolves to its value. */
-const driveUntil = async (p) => {
-  const state = { done: false }
-  p.then(() => { state.done = true }, () => { state.done = true })
-  while (!state.done) {
-    await settle()
-    if (!state.done && !fireNextTimer(Infinity)) await tick()
-  }
-  return p
-}
-/** No transaction left, finished ones released, WeakRefs cleared. */
-const idle = async () => {
-  await settle()
-  pruneFinished(rawDatabase)
+
+/** Live bytes once pending callbacks ran and finished transactions are gone. */
+const liveBytes = async () => {
   for (let i = 0; i < 3; i++) {
-    gc()
     await tick()
+    for (const raw of rawDatabases) {
+      raw.transactions = raw.transactions.filter(tx => tx._state !== 'finished')
+    }
+    if (HAS_GC) globalThis.gc()
+  }
+  return liveBytesSync()
+}
+
+const assert = (cond, message) => {
+  if (!cond) throw new Error(message)
+}
+
+const openRaw = name => new Promise((resolve, reject) => {
+  const req = indexedDB.open(name)
+  req.onsuccess = () => resolve(req.result)
+  req.onerror = () => reject(req.error)
+})
+
+const dbRows = async name => {
+  const db = await openRaw(name)
+  const rows = await new Promise((resolve, reject) => {
+    const req = db.transaction(['updates'], 'readonly').objectStore('updates').getAll()
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error)
+  })
+  db.close()
+  return { count: rows.length, bytes: rows.reduce((sum, row) => sum + row.byteLength, 0) }
+}
+
+const loadText = async name => {
+  const doc = new Y.Doc()
+  const provider = new IndexeddbPersistence(name, doc)
+  await provider.whenSynced
+  const text = doc.getText('t').toString()
+  await provider.destroy()
+  return text
+}
+
+/** Appends `edits` characters, one transaction each, yielding regularly. */
+const type = async (doc, edits) => {
+  const text = doc.getText('t')
+  for (let i = 0; i < edits; i++) {
+    text.insert(text.length, String.fromCharCode(97 + i % 26))
+    if (i % 100 === 99) await tick()
   }
 }
 
-// --- Workload ---------------------------------------------------------------
-let rngState = SEED
-const random = () => { // mulberry32
-  rngState = (rngState + 0x6D2B79F5) | 0
-  let r = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState)
-  r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r
-  return ((r ^ (r >>> 14)) >>> 0) / 4294967296
-}
-let editNr = 0
-/** One small edit: mostly text at a random place, some map overwrites. */
-const edit = (doc) => {
-  editNr++
-  if (editNr % 4 === 0) {
-    doc.getMap('progress').set('book-' + Math.floor(random() * 20), { at: editNr, pct: random() })
-  } else {
-    const text = doc.getText('text')
-    text.insert(Math.floor(random() * text.length), `edit ${editNr} ${random().toString(36).slice(2)} `)
-  }
-}
-let docNr = 0
-const newDoc = () => {
+const backlog = async () => {
+  const name = 'memory-bench-backlog'
+  await clearDocument(name)
+
+  const controlBefore = await liveBytes()
+  const control = new Y.Doc()
+  await type(control, BACKLOG_EDITS)
+  const controlBytes = await liveBytes() - controlBefore
+
+  let failing = false
   const doc = new Y.Doc()
-  doc.clientID = SEED + ++docNr // random by default: varint sizes would vary
-  return doc
+  const provider = new IndexeddbPersistence(name, doc, {
+    transactionRunner: async work => {
+      if (failing) throw new Error('simulated write failure')
+      return work()
+    }
+  })
+  provider.on('error', () => {})
+  await provider.whenSynced
+  failing = true
+  const before = await liveBytes()
+  await type(doc, BACKLOG_EDITS)
+  const retained = await liveBytes() - before - controlBytes
+  const bufferedUpdates = provider._pendingUpdates.length
+  const bufferedBytes = provider._pendingUpdates.reduce((sum, u) => sum + u.byteLength, 0)
+
+  failing = false
+  await provider.flush()
+  const expected = doc.getText('t').toString()
+  await provider.destroy()
+  const rows = await dbRows(name)
+  assert(expected === control.getText('t').toString(), 'backlog: docs diverged')
+  assert(await loadText(name) === expected, 'backlog: edits lost')
+  await clearDocument(name)
+  return { edits: BACKLOG_EDITS, retained, bufferedUpdates, bufferedBytes, rowsAfterRecovery: rows.count, dbBytesAfterRecovery: rows.bytes }
+}
+
+const hydration = async () => {
+  const name = 'memory-bench-hydration'
+  await clearDocument(name)
+  // Written as raw rows, so that the row count does not depend on how the
+  // provider batches or merges its writes.
+  await new IndexeddbPersistence(name, new Y.Doc()).destroy()
+  let source = new Y.Doc()
+  let rows = []
+  source.on('update', u => { rows.push(u) })
+  for (let i = 0; i < HYDRATION_ROWS; i++) {
+    source.getArray('a').push([String(i).padEnd(HYDRATION_ROW_CHARS, 'x')])
+  }
+  const db = await openRaw(name)
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(['updates'], 'readwrite')
+    for (const row of rows) tx.objectStore('updates').add(row)
+    tx.oncomplete = resolve
+    tx.onabort = () => reject(tx.error)
+  })
+  db.close()
+  const dbBytes = rows.reduce((sum, u) => sum + u.byteLength, 0)
+  source.destroy()
+  source = rows = /** @type {any} */ (null)
+
+  const doc = new Y.Doc()
+  const before = await liveBytes()
+  let start = 0
+  let peak = 0
+  const onStart = () => {
+    if (start === 0) start = liveBytesSync() - before
+  }
+  const onIntegrated = () => { peak = Math.max(peak, liveBytesSync() - before) }
+  doc.on('beforeTransaction', onStart)
+  doc.on('beforeObserverCalls', onIntegrated)
+  doc.on('afterTransaction', onIntegrated)
+  const provider = new IndexeddbPersistence(name, doc)
+  provider._storeTimeout = 1e9 // no trim: only the load is measured
+  await provider.whenSynced
+  doc.off('beforeTransaction', onStart)
+  doc.off('beforeObserverCalls', onIntegrated)
+  doc.off('afterTransaction', onIntegrated)
+  const synced = await liveBytes() - before
+  assert(doc.getArray('a').length === HYDRATION_ROWS, 'hydration: rows lost')
+  await provider.destroy()
+  await clearDocument(name)
+  return { rows: HYDRATION_ROWS, dbBytes, start, peak: Math.max(start, peak), synced }
+}
+
+const destroyed = async (openFails) => {
+  const name = i => `memory-bench-destroyed-${i}`
+  const docs = []
+  let providers = []
+  const factory = /** @type {any} */ (indexedDB)
+  if (openFails) factory.open = () => { throw new Error('simulated open failure') }
+  try {
+    for (let i = 0; i < DESTROYED_PROVIDERS; i++) {
+      const doc = new Y.Doc()
+      const provider = new IndexeddbPersistence(name(i), doc)
+      provider.on('error', () => {})
+      if (!openFails) await provider.whenSynced
+      await type(doc, DESTROYED_EDITS)
+      docs.push(doc)
+      providers.push(provider)
+    }
+    await Promise.all(providers.map(p => p.destroy()))
+  } finally {
+    if (openFails) delete factory.open
+  }
+  const bufferedBytes = providers.reduce((sum, p) => sum + p._pendingUpdates.reduce((s, u) => s + u.byteLength, 0), 0)
+  const kept = await liveBytes()
+  providers = []
+  const retained = kept - await liveBytes()
+  // The docs stay reachable until here, so they are not part of `retained`.
+  for (const doc of docs) assert(doc.getText('t').length === DESTROYED_EDITS, 'destroyed: edits lost')
+  if (!openFails) {
+    for (let i = 0; i < DESTROYED_PROVIDERS; i++) await clearDocument(name(i))
+  }
+  return { providers: DESTROYED_PROVIDERS, retained, retainedPerProvider: retained / DESTROYED_PROVIDERS, bufferedBytes }
+}
+
+const reattach = async () => {
+  const name = 'memory-bench-reattach'
+  await clearDocument(name)
+  const server = new Y.Doc()
+  await type(server, 2_000)
+  server.getText('t').insert(0, 'y'.repeat(50_000))
+  const state = Y.encodeStateAsUpdate(server)
+  let first = { count: 0, bytes: 0 }
+  // the first attach stores the content, the others find it stored
+  for (let i = 0; i <= REATTACHES; i++) {
+    const doc = new Y.Doc()
+    Y.applyUpdate(doc, state)
+    const provider = new IndexeddbPersistence(name, doc)
+    await provider.whenSynced
+    await provider.destroy()
+    if (i === 0) first = await dbRows(name)
+  }
+  const last = await dbRows(name)
+  assert(await loadText(name) === server.getText('t').toString(), 're-attach: content differs')
+  await clearDocument(name)
+  return { reattaches: REATTACHES, stateBytes: state.byteLength, firstBytes: first.bytes, rows: last.count, dbBytes: last.bytes }
 }
 
 const main = async () => {
-  const {
-    IndexeddbPersistence, storeState, readSnapshot, writeSnapshot
-  } = await import(new URL(LIB, import.meta.url).href)
-
-  let failing = false
-  const errors = { count: 0 }
-  const transactionRunner = async (work) => {
-    if (failing) throw new Error('transactionRunner down')
-    return work()
-  }
-  const attach = (doc) => {
-    const provider = new IndexeddbPersistence(DB, doc, { transactionRunner })
-    provider._storeTimeout = 1e9 // trims are run explicitly below
-    provider.on('error', () => { errors.count++ })
-    return provider
-  }
-
-  const phases = []
-  const phase = async (name, work) => {
-    await idle()
-    Object.assign(counters, { read: 0, maxRead: 0, added: 0, rows: 0 })
-    const start = liveBytes()
-    const heapStart = process.memoryUsage().heapUsed
-    peak = start
-    sampling = true
-    const extra = await work()
-    sample()
-    sampling = false
-    await idle()
-    const end = liveBytes()
-    phases.push({
-      name,
-      peakBytes: peak - start,
-      retainedBytes: end - start,
-      heapBytes: process.memoryUsage().heapUsed - heapStart,
-      ...counters,
-      extra: extra || {}
-    })
-  }
-
-  // The base row: a document of some size, written as a snapshot.
-  {
-    const seedDoc = newDoc()
-    seedDoc.transact(() => { for (let i = scaled(8000); i > 0; i--) edit(seedDoc) })
-    await driveUntil(writeSnapshot(DB, Y.encodeStateAsUpdate(seedDoc)))
-    // One committed full trim (bookkeeping), then a tail of small rows.
-    const doc = newDoc()
-    const provider = attach(doc)
-    await driveUntil(provider.whenSynced)
-    await driveUntil(storeState(provider))
-    for (let i = scaled(2000); i > 0; i--) edit(doc)
-    await driveUntil(provider.flush())
-    await driveUntil(provider.destroy())
-  }
-
-  const doc = newDoc()
-  /** @type {any} */
-  let provider
-  await phase('hydrate', async () => {
-    let applied = 0
-    // Rows applied one by one fire one event each: sample a few of them.
-    const onUpdate = () => { if (applied++ % 200 === 0) sample() }
-    doc.on('update', onUpdate)
-    provider = attach(doc)
-    await driveUntil(provider.whenSynced)
-    doc.off('update', onUpdate)
-  })
-  const encodedBytes = Y.encodeStateAsUpdate(doc).byteLength
-
-  await phase('flush', async () => {
-    let updateBytes = 0
-    const onUpdate = (u) => { updateBytes += u.byteLength }
-    doc.on('update', onUpdate)
-    for (let i = scaled(2000); i > 0; i--) {
-      edit(doc)
-      if (i % 50 === 1) await driveUntil(provider.flush())
-    }
-    doc.off('update', onUpdate)
-    return { updateBytes }
-  })
-  await phase('trim-delta', () => driveUntil(storeState(provider, false)))
-  await phase('trim-full', () => driveUntil(storeState(provider)))
-
-  await phase('backlog', async () => {
-    let updateBytes = 0
-    const onUpdate = (u) => { updateBytes += u.byteLength }
-    doc.on('update', onUpdate)
-    const before = liveBytes()
-    errors.count = 0
-    failing = true
-    const edits = scaled(3000)
-    for (let i = 0; i < edits; i++) {
-      edit(doc)
-      await advanceBy(500)
-      if (i % 250 === 0) sample()
-    }
-    doc.off('update', onUpdate)
-    await idle()
-    const backlogBytes = liveBytes() - before
-    const failedAttempts = errors.count
-    failing = false
-    await driveUntil(provider.flush())
-    return { updateBytes, backlogBytes, failedAttempts }
-  })
-
-  await driveUntil(provider.destroy())
-  await phase('reattach', async () => {
-    for (let i = 0; i < 5; i++) {
-      provider = attach(doc)
-      await driveUntil(provider.whenSynced)
-      await driveUntil(provider.flush())
-      await driveUntil(provider.destroy())
-    }
-    return { attaches: 5 }
-  })
-  provider = null
-
-  await phase('snapshot', async () => {
-    const snapshot = await driveUntil(readSnapshot(DB))
-    return { snapshotBytes: snapshot.byteLength }
-  })
-
-  // The doc outlives its providers here; the harness holds no reference.
-  await phase('destroy', async () => {
-    const live = newDoc()
-    const docListeners = () => [...live._observers.values()].reduce((n, fns) => n + fns.size, 0)
-    const docBefore = docListeners() // Yjs registers a few of its own
-    const before = listenerCount()
-    /** @type {Array<WeakRef<any>>} */
-    const providers = []
-    /** @type {Array<WeakRef<any>>} */
-    const connections = []
-    const cycle = async () => {
-      const p = attach(live)
-      await driveUntil(p.whenSynced)
-      live.getMap('progress').set('cycle', providers.length)
-      await driveUntil(p.flush())
-      providers.push(new WeakRef(p))
-      connections.push(new WeakRef(p.db))
-      await driveUntil(p.destroy())
-    }
-    for (let i = 0; i < 20; i++) await cycle()
-    await idle()
-    const alive = (refs) => refs.filter(ref => ref.deref() !== undefined).length
-    return {
-      cycles: 20,
-      providersAlive: alive(providers),
-      connectionsAlive: alive(connections),
-      windowListenersLeft: listenerCount() - before,
-      docListenersLeft: docListeners() - docBefore
-    }
-  })
-
-  // Nothing above may have lost an edit of the live doc.
-  const reloaded = newDoc()
-  const check = attach(reloaded)
-  await driveUntil(check.whenSynced)
-  Y.applyUpdate(doc, Y.encodeStateAsUpdate(reloaded)) // the 'destroy' phase's own edits
-  const intact = reloaded.getText('text').toString() === doc.getText('text').toString() &&
-    Y.encodeStateVector(reloaded).byteLength === Y.encodeStateVector(doc).byteLength &&
-    [...doc.getMap('progress').entries()].every(([k, v]) => JSON.stringify(reloaded.getMap('progress').get(k)) === JSON.stringify(v))
-  await driveUntil(check.destroy())
+  const t0 = performance.now()
+  const a = await backlog()
+  const b = await hydration()
+  const c = { worked: await destroyed(false), openFailed: await destroyed(true) }
+  const d = await reattach()
+  const runMs = performance.now() - t0
 
   if (JSON_OUT) {
-    console.log(JSON.stringify({ encodedBytes, intact, phases }))
-  } else {
-    console.log(`\n=== y-idb memory: live bytes per phase (${LIB}) ===`)
-    console.log(`document: ${fmtBytes(encodedBytes)} encoded; data intact after reload: ${intact}`)
-    console.log('phase | peak | retained | heap | read | maxRead | added | rows')
-    for (const p of phases) {
-      console.log([
-        p.name, fmtBytes(p.peakBytes), fmtBytes(p.retainedBytes), fmtBytes(p.heapBytes),
-        fmtBytes(p.read), fmtBytes(p.maxRead), fmtBytes(p.added), p.rows
-      ].join(' | '))
-    }
-    for (const p of phases) {
-      const extra = Object.entries(p.extra).map(([k, v]) => `${k}=${k.endsWith('Bytes') ? fmtBytes(v) : v}`)
-      if (extra.length > 0) console.log(`${p.name}: ${extra.join(' ')}`)
-    }
+    console.log(JSON.stringify({ gc: HAS_GC, backlog: a, hydration: b, destroyed: c, reattach: d, runMs }))
+    return
   }
-  if (!intact) throw new Error('the reloaded document differs from the live one')
+  console.log('\n=== y-idb memory: what the provider keeps alive ===')
+  if (!HAS_GC) console.log('WARNING: no global.gc (run with node --expose-gc): retained figures include garbage')
+  console.log(`a) backlog, ${a.edits} edits while writes fail: retained ${fmtBytes(a.retained)} | buffered ${a.bufferedUpdates} updates, ${fmtBytes(a.bufferedBytes)} | after recovery ${a.rowsAfterRecovery} rows, ${fmtBytes(a.dbBytesAfterRecovery)}`)
+  console.log(`b) hydration, ${b.rows} rows, ${fmtBytes(b.dbBytes)}: raw rows ${fmtBytes(b.start)} | peak ${fmtBytes(b.peak)} | synced ${fmtBytes(b.synced)} | peak/synced ${(b.peak / b.synced).toFixed(2)}`)
+  for (const [label, r] of /** @type {Array<[string, typeof c.worked]>} */ ([['worked', c.worked], ['open failed', c.openFailed]])) {
+    console.log(`c) ${r.providers} destroyed providers kept (${label}): retained ${fmtBytes(r.retained)}, ${fmtBytes(r.retainedPerProvider)} each | still buffered ${fmtBytes(r.bufferedBytes)}`)
+  }
+  console.log(`d) ${d.reattaches} re-attaches of a preloaded ${fmtBytes(d.stateBytes)} doc: database ${fmtBytes(d.firstBytes)} -> ${fmtBytes(d.dbBytes)} in ${d.rows} rows (${(d.dbBytes / d.stateBytes).toFixed(1)}x the doc)`)
+  console.log(`run ${(runMs / 1000).toFixed(1)} s`)
 }
 
 main().catch(err => {

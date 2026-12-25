@@ -52,12 +52,10 @@ that identifies this document. In most cases, you want to use the same identifie
 that is used as the room-name in the connection provider.
 
 <b>Tiered trim.</b> When the updates store reaches
-<code>PREFERRED_TRIM_SIZE</code> (500) rows, or the rows on top of the base
-row outgrow the byte budget below (e.g. a large value that is overwritten
-again and again), the provider trims it. The common trim is
-<i>incremental</i>: the fresh tail of rows is folded into ONE delta row
-with <code>Y.mergeUpdates</code> — O(new updates) work — so trim latency
-and bytes written stay flat as the document ages. A <i>full
+<code>PREFERRED_TRIM_SIZE</code> (500) rows, the provider trims it. The
+common trim is <i>incremental</i>: the fresh tail of rows is folded into
+ONE delta row with <code>Y.mergeUpdates</code> — O(new updates) work — so
+trim latency and bytes written stay flat as the document ages. A <i>full
 consolidation</i> (re-encode the whole document into a single row, which
 also drops content Yjs has garbage-collected in memory) runs only when
 delta rows have accumulated: when the trim would write the
@@ -85,10 +83,9 @@ full consolidation. It saves the work but frees no space. Explicit
 
 An optional <code>options.writeDebounceMs</code> (default <code>0</code>, which
 coalesces writes on a microtask) can be supplied to debounce and aggregate
-updates; every 100 updates of a debounced batch are merged into one row.
-Document updates are batched and written by an internal flusher that keeps at
-most 1 in-flight flush transaction to reduce WebKit database transaction hangs
-and silent write drops. Note that other operations
+updates. Document updates are batched and written by an internal flusher that
+keeps at most 1 in-flight flush transaction to reduce WebKit database
+transaction hangs and silent write drops. Note that other operations
 (<code>set</code>/<code>del</code>, periodic compaction, the page-hide flush,
 and the final flush during <code>destroy()</code>) open their own
 transactions; supply <code>options.transactionRunner</code> if all writes
@@ -141,13 +138,10 @@ is found for the given doc name.
   <dd>
 The "error" event is fired when a database transaction or operation fails
 (e.g. QuotaExceededError, aborted transaction). Failed update batches are
-kept in memory and retried until a write succeeds or the provider is
-destroyed. While the database keeps failing, a large backlog that has
-outgrown the document's encoded state is replaced by it. If the database
-cannot be opened at all, nothing can be persisted: the provider stops
-collecting updates, and a new one has to be created to try again. A stored
-update row that cannot be decoded (storage corruption, a bad
-<code>writeSnapshot</code> payload) is skipped and reported here; the
+kept in memory and retried; while the database keeps failing, unwritten
+updates stay in memory (see <a href="#memory">Memory</a>). A stored
+update row that cannot be decoded (storage corruption,
+a bad <code>writeSnapshot</code> payload) is skipped and reported here; the
 remaining content still loads, "synced" still fires, and the next trim
 consolidates fully, deleting the bad row.
   </dd>
@@ -228,6 +222,23 @@ doc to the full persisted state. The optional <code>transactionRunner</code>
 wraps the whole open→read→close unit.
   </dd>
 </dl>
+
+## Memory
+
+* **Write buffer:** updates not yet written (before the database opens, during
+  a long `writeDebounceMs` or while writes fail) are held in memory. Past 500
+  buffered updates (`MAX_BUFFERED_UPDATES`) they are merged into one, so a
+  backlog is a few buffers instead of one per edit. The merged update still
+  grows with the content.
+* **Attaching to a loaded document:** only the content the database does not
+  hold yet is written, not another copy of the whole document.
+* **Failed open:** if the database cannot be opened, nothing can ever be
+  written. The provider emits `error`, drops its buffer and stops buffering
+  further document updates.
+* **Destroy:** once `destroy()` has completed, the provider releases its update
+  buffer and database handle, even if the app keeps a reference to it.
+* **Flush:** concurrent `flush()` calls share one drain loop, so calling it
+  often while writes fail does not pile up timers.
 
 ## License
 

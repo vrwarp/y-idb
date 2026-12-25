@@ -31,17 +31,25 @@ import * as visibilityDestroy from './visibility-destroy.tests.js'
 import * as yjsPeerFloor from './yjs-peer-floor.tests.js'
 import * as detachedUpdate from './detached-update.tests.js'
 import * as debounceRetryBackoff from './debounce-retry-backoff.tests.js'
-import * as memOpen from './mem-open.tests.js'
-import * as memSnapshot from './mem-snapshot.tests.js'
-import * as memHydrate from './mem-hydrate.tests.js'
-import * as memInitstate from './mem-initstate.tests.js'
-import * as memTrim from './mem-trim.tests.js'
-import * as memFlush from './mem-flush.tests.js'
-import * as memBacklog from './mem-backlog.tests.js'
-import * as memPagehide from './mem-pagehide.tests.js'
-import * as memFootprint from './mem-footprint.tests.js'
-import * as memLifecycle from './mem-lifecycle.tests.js'
-import * as memProfile from './mem-profile.tests.js'
+import * as mem01UnboundedBuffer from './mem-01-unbounded-buffer.tests.js'
+import * as mem02OpenFailureLeak from './mem-02-open-failure-leak.tests.js'
+import * as mem03SyncedListener from './mem-03-synced-listener.tests.js'
+import * as mem04RequeueSuperset from './mem-04-requeue-superset.tests.js'
+import * as mem05DestroyDoubleEncode from './mem-05-destroy-double-encode.tests.js'
+import * as mem06DestroyRelease from './mem-06-destroy-release.tests.js'
+import * as mem07ApplyReleaseRows from './mem-07-apply-release-rows.tests.js'
+import * as mem08ParkedDuplicates from './mem-08-parked-duplicates.tests.js'
+import * as mem09BatchCursor from './mem-09-batch-cursor.tests.js'
+import * as mem10FreshStoreCursor from './mem-10-fresh-store-cursor.tests.js'
+import * as mem11TailKeys from './mem-11-tail-keys.tests.js'
+import * as mem12FullStateRetained from './mem-12-full-state-retained.tests.js'
+import * as mem13SingleRowTail from './mem-13-single-row-tail.tests.js'
+import * as mem14VisibilityPileup from './mem-14-visibility-pileup.tests.js'
+import * as mem15InitialStateDiff from './mem-15-initial-state-diff.tests.js'
+import * as mem16FlushLoops from './mem-16-flush-loops.tests.js'
+import * as mem17FlushBatchRelease from './mem-17-flush-batch-release.tests.js'
+import * as mem18SnapshotView from './mem-18-snapshot-view.tests.js'
+import * as mem20InterruptedTrim from './mem-20-interrupted-trim.tests.js'
 
 import { runTests } from 'lib0/testing.js'
 import { isBrowser, isNode } from 'lib0/environment.js'
@@ -84,17 +92,25 @@ runTests({
   yjsPeerFloor,
   detachedUpdate,
   debounceRetryBackoff,
-  memOpen,
-  memSnapshot,
-  memHydrate,
-  memInitstate,
-  memTrim,
-  memFlush,
-  memBacklog,
-  memPagehide,
-  memFootprint,
-  memLifecycle,
-  memProfile
+  mem01UnboundedBuffer,
+  mem02OpenFailureLeak,
+  mem03SyncedListener,
+  mem04RequeueSuperset,
+  mem05DestroyDoubleEncode,
+  mem06DestroyRelease,
+  mem07ApplyReleaseRows,
+  mem08ParkedDuplicates,
+  mem09BatchCursor,
+  mem10FreshStoreCursor,
+  mem11TailKeys,
+  mem12FullStateRetained,
+  mem13SingleRowTail,
+  mem14VisibilityPileup,
+  mem15InitialStateDiff,
+  mem16FlushLoops,
+  mem17FlushBatchRelease,
+  mem18SnapshotView,
+  mem20InterruptedTrim
 }).then(success => {
   /* istanbul ignore next */
   if (isNode) {

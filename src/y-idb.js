@@ -26,6 +26,14 @@ export const MAX_SEGMENT_ROWS = 24
 export const MIN_FULL_COMPACT_BYTES = 1_048_576
 
 /**
+ * Maximum number of updates buffered in memory while they cannot be written
+ * (failing writes, a database that is still opening, a long debounce). An
+ * update beyond it merges the whole buffer into one (see
+ * `_mergePendingUpdates`).
+ */
+export const MAX_BUFFERED_UPDATES = 500
+
+/**
  * While trims keep failing, the trim a flush arms waits `_storeTimeout` *
  * 2^failures instead of `_storeTimeout`, with the exponent capped here:
  * at most 256 s (about 4 minutes) for the default 1 s timeout.
@@ -48,39 +56,10 @@ export const MAX_RETRY_BACKOFF_MS = 30_000
 const RETRY_BACKOFF_BASE_MS = 100
 
 /**
- * Estimated memory held by the queue of a failing flush from which on it is
- * worth replacing with the doc's state (see `_collapseBacklog`). High enough
- * that a short failure never encodes the whole doc.
- */
-const MIN_BACKLOG_COLLAPSE_BYTES = 262_144
-
-/**
- * Approximate heap cost of one queued update besides its bytes (the
- * Uint8Array, its ArrayBuffer and the backing store). For keystroke-sized
- * updates it is nearly all of the backlog's memory.
- */
-const QUEUED_UPDATE_OVERHEAD_BYTES = 300
-
-/**
- * How many updates of a debounced batch are merged into one row. The time
- * Y.mergeUpdates takes grows with the square of their number, so a long
- * batch (e.g. a backlog after failed flushes) is merged in runs.
- */
-const MERGE_RUN_LENGTH = 100
-
-/**
  * Byte length of the update Yjs encodes for an empty document: a state that
  * holds no content, so there is nothing worth writing.
  */
 const EMPTY_UPDATE_BYTES = 2
-
-/**
- * Hydration writes an initial state up to this size without comparing it to
- * the stored rows (see `initialStateRow`): merging every row costs more than
- * the few bytes it could save, e.g. for a doc that app code seeds with a
- * handful of defaults before each load.
- */
-const MIN_INITIAL_STATE_DIFF_BYTES = 1024
 
 /**
  * IDB request to promise. Used instead of lib0's request wrappers, which
@@ -98,44 +77,18 @@ const rtop = request => promise.create((resolve, reject) => {
 })
 
 /**
- * Close the connection when another one wants to upgrade or delete the
- * database, which has to wait until then. Shared by every connection: a
- * closure made in `openDatabase` would keep the open request alive with it.
- *
- * @param {Event} event
- */
-const closeOnVersionChange = event => {
-  /** @type {IDBDatabase} */ (event.target).close()
-}
-
-/**
  * Open (creating it on first use) database `name` with this module's store
  * layout: an autoIncrement updates store and a custom key-value store.
- *
- * Not lib0's `openDB`: that adds a window 'unload' listener per call which it
- * never removes, so every provider and every snapshot call would keep its
- * closed connection in memory for as long as the page lives, and the
- * listener alone can keep a page out of the back/forward cache. The browser
- * closes the connections of a page that goes away by itself.
  *
  * @param {string} name
  * @return {Promise<IDBDatabase>}
  */
-const openDatabase = name => promise.create((resolve, reject) => {
-  // Inside the promise, so that a throw (no IndexedDB at all, storage access
-  // denied) is a rejection like any other failed open.
-  const request = indexedDB.open(name)
-  request.onupgradeneeded = () => idb.createStores(request.result, [
+const openDatabase = name => idb.openDB(name, db =>
+  idb.createStores(db, [
     [updatesStoreName, { autoIncrement: true }],
     [customStoreName]
   ])
-  request.onerror = () => reject(/** @type {DOMException} */ (request.error))
-  request.onsuccess = () => {
-    const db = request.result
-    db.onversionchange = closeOnVersionChange
-    resolve(db)
-  }
-})
+)
 
 /**
  * @param {IDBObjectStore} store
@@ -143,15 +96,6 @@ const openDatabase = name => promise.create((resolve, reject) => {
  */
 const getLastKey = store =>
   rtop(store.openKeyCursor(null, 'prev')).then(cursor => cursor === null ? null : cursor.key)
-
-/**
- * @param {IDBObjectStore} store
- * @param {IDBKeyRange} range
- * @return {Promise<Array<{ k: any, v: any }>>}
- */
-const getAllKeysValues = (store, range) =>
-  promise.all([rtop(store.getAllKeys(range)), rtop(store.getAll(range))])
-    .then(([ks, vs]) => ks.map((/** @type {any} */ k, /** @type {number} */ i) => ({ k, v: vs[i] })))
 
 /**
  * Run `work` through `transactionRunner` when one is supplied. Callers attach
@@ -229,77 +173,19 @@ const restoreCursorOnAbort = (idbPersistence, tx) => {
  * The adds of one readwrite transaction get consecutive autoIncrement keys
  * (no other transaction on the store runs in between), so a first key equal
  * to `_dbref` proves no unseen row sits between the rows already applied
- * and the batch. Otherwise (another tab wrote first, or the key generator
- * is ahead of `_dbref`, e.g. on a fresh store whose keys start at 1)
- * `_dbref` stays put and the next trim reads the batch again.
+ * and the batch. So does a first key of 1 while `_dbref` is 0 (a store that
+ * was empty when last read): generated keys start at 1, so no row was ever
+ * committed before the batch. Otherwise (another tab wrote first, or the
+ * key generator is ahead of `_dbref`) `_dbref` stays put and the next trim
+ * reads the batch again.
  *
  * @param {IndexeddbPersistence} idbPersistence
- * @param {Array<IDBRequest<IDBValidKey>>} requests The batch's first and last add()
- *   requests (one entry for a single update)
+ * @param {Array<IDBRequest<IDBValidKey>>} requests The batch's first and last add() requests (one if it has a single update)
  */
 const advanceCursorPastOwnRows = (idbPersistence, requests) => {
-  if (requests.length > 0 && requests[0].result === idbPersistence._dbref) {
+  if (requests.length > 0 && requests[0].result === Math.max(idbPersistence._dbref, 1)) {
     idbPersistence._dbref = /** @type {number} */ (requests[requests.length - 1].result) + 1
   }
-}
-
-/**
- * Whether the rows on top of the base row hold more bytes than a trim lets
- * them (see `_storeState`): time to trim, however few rows there are.
- * Counting rows alone would keep up to PREFERRED_TRIM_SIZE - 1 large updates
- * (e.g. overwrites of one big value) that every later load reads back into
- * memory, for a document the size of one of them.
- *
- * @param {IndexeddbPersistence} idbPersistence
- * @return {boolean}
- */
-const deltaBytesExceeded = ({ _deltaBytes, _baseBytes, _trimFullCompactBytes }) =>
-  _deltaBytes > Math.max(_trimFullCompactBytes, _baseBytes)
-
-/**
- * Restart the byte count behind `deltaBytesExceeded` from what a trim leaves
- * in the store, once the trim commits: an aborted one keeps the count, so
- * the next flush arms another. Both values are within the budget then, so a
- * large document does not trim again until it has written as much again.
- *
- * @param {IndexeddbPersistence} idbPersistence
- * @param {IDBTransaction} tx The trim's transaction
- * @param {number} baseBytes
- * @param {number} deltaBytes
- */
-const setStoredBytesOnCommit = (idbPersistence, tx, baseBytes, deltaBytes) => {
-  tx.addEventListener('complete', () => {
-    idbPersistence._baseBytes = baseBytes
-    idbPersistence._deltaBytes = deltaBytes
-  })
-}
-
-/**
- * Merge the updates of a debounced batch, in place, into one per
- * MERGE_RUN_LENGTH of them: every update left becomes a row, i.e. a request
- * and a structured clone now, and a row to load later. In place, so that a
- * failed attempt re-buffers the merged updates.
- *
- * A batch that cannot be merged is left as it is, for `addBatch` to deal
- * with. That includes one holding a detached update (0 bytes, where the
- * smallest valid update has EMPTY_UPDATE_BYTES): a merge must never drop it
- * unnoticed.
- *
- * @param {Array<Uint8Array>} batch
- */
-const mergeBatch = batch => {
-  if (batch.length < 2 || batch.some(update => update.byteLength === 0)) return
-  /** @type {Array<Uint8Array>} */
-  const merged = []
-  try {
-    for (let i = 0; i < batch.length; i += MERGE_RUN_LENGTH) {
-      const run = batch.slice(i, i + MERGE_RUN_LENGTH)
-      merged.push(run.length === 1 ? run[0] : Y.mergeUpdates(run))
-    }
-  } catch (e) {
-    return
-  }
-  batch.splice(0, batch.length, ...merged)
 }
 
 /**
@@ -317,12 +203,11 @@ const mergeBatch = batch => {
  * replaces `batch` in place (a failure handler re-buffers it), and the
  * caller reports `addError`.
  *
- * `requests` holds only the first and the last add() request, all that
- * `advanceCursorPastOwnRows` reads: the callers keep it until the commit,
- * and holding every request would keep one finished IDBRequest per update
- * alive, for a large backlog more than the updates themselves.
- *
  * Throws, with nothing written, when a transaction cannot be opened.
+ *
+ * Only the first and the last add() request are returned (all that
+ * advanceCursorPastOwnRows needs), so a large batch does not keep one
+ * request per update alive until the commit.
  *
  * @param {IndexeddbPersistence} idbPersistence
  * @param {() => IDBTransaction} newTransaction
@@ -333,11 +218,13 @@ const addBatch = (idbPersistence, newTransaction, batch) => {
   const tx = newTransaction()
   const store = tx.objectStore(updatesStoreName)
   try {
-    /** @type {Array<IDBRequest<IDBValidKey>>} */
+    /**
+     * @type {Array<IDBRequest<IDBValidKey>>}
+     */
     const requests = []
-    for (const update of batch) {
-      requests[requests.length === 0 ? 0 : 1] = store.add(update)
-    }
+    batch.forEach(update => {
+      requests[Math.min(requests.length, 1)] = store.add(update)
+    })
     return { tx, requests, addError: null }
   } catch (addError) {
     tx.abort()
@@ -394,6 +281,13 @@ const emitIsolated = (observable, name, args) => {
 const updateListeners = doc => doc._observers instanceof Map ? doc._observers.get('update') : undefined
 
 /**
+ * @param {Uint8Array} a
+ * @param {Uint8Array|null} b
+ * @return {boolean}
+ */
+const equalBytes = (a, b) => a === b || (b !== null && a.length === b.length && a.every((byte, i) => byte === b[i]))
+
+/**
  * Apply rows read from the updates store. They are applied with origin ===
  * idbPersistence, so _storeUpdate does not write them back.
  *
@@ -411,6 +305,9 @@ const updateListeners = doc => doc._observers instanceof Map ? doc._observers.ge
  * transaction — under our origin. Queue the parked bytes first (Yjs keeps
  * them V2-encoded; Y.convertUpdateFormatV2ToV1 is exported from yjs 13.5.23
  * on, hence the peer floor) so everything the load integrates is persisted.
+ * Bytes that are already buffered or stored are not queued again: a parked
+ * update whose dependency never arrives would otherwise add another copy of
+ * itself to the database on every load.
  *
  * Yjs encodes an update for every transaction while the doc has an 'update'
  * listener. For this transaction that update is as large as everything
@@ -421,22 +318,19 @@ const updateListeners = doc => doc._observers instanceof Map ? doc._observers.ge
  * 'beforeTransaction' re-attaches it first: writes made in reaction to the
  * load are still persisted.
  *
- * `rows` is consumed: each slot is cleared as its row is applied. The array
- * is a getAll() result, which the finished request and the caller's promise
- * chain still reference, so the raw rows (up to about twice the document)
- * would otherwise stay in memory next to the doc built from them until the
- * whole load is over.
- *
  * @param {IndexeddbPersistence} idbPersistence
- * @param {Array<Uint8Array|undefined>} rows
+ * @param {Array<Uint8Array>} rows
  */
 const applyStoredUpdates = (idbPersistence, rows) => {
   const doc = idbPersistence.doc
-  const { pendingStructs, pendingDs } = doc.store
-  if (rows.length > 0 && (pendingStructs || pendingDs)) {
-    if (pendingStructs) idbPersistence._pendingUpdates.push(Y.convertUpdateFormatV2ToV1(pendingStructs.update))
-    if (pendingDs) idbPersistence._pendingUpdates.push(Y.convertUpdateFormatV2ToV1(pendingDs))
-    idbPersistence._scheduleFlush()
+  const hasRows = rows.length > 0
+  if (hasRows) {
+    const { pendingStructs, pendingDs } = doc.store
+    const queueStructs = pendingStructs && !equalBytes(pendingStructs.update, idbPersistence._savedPendingStructs)
+    const queueDs = pendingDs && !equalBytes(pendingDs, idbPersistence._savedPendingDs)
+    if (queueStructs) idbPersistence._pendingUpdates.push(Y.convertUpdateFormatV2ToV1(pendingStructs.update))
+    if (queueDs) idbPersistence._pendingUpdates.push(Y.convertUpdateFormatV2ToV1(pendingDs))
+    if (queueStructs || queueDs) idbPersistence._scheduleFlush()
   }
   const storeUpdate = idbPersistence._storeUpdate
   const listeners = updateListeners(doc)
@@ -464,13 +358,22 @@ const applyStoredUpdates = (idbPersistence, rows) => {
       // Registered in here so it fires for the next transaction, not this one.
       if (detached) doc.on('beforeTransaction', reattach)
       rows.forEach((val, i) => {
-        rows[i] = undefined
         try {
-          Y.applyUpdate(doc, /** @type {Uint8Array} */ (val))
+          Y.applyUpdate(doc, val)
         } catch (err) {
           errors.push(err)
         }
+        // Release each row once it is applied: keeping them all until the
+        // load is integrated holds the raw database next to the decoded doc.
+        rows[i] = /** @type {any} */ (null)
       })
+      // What is parked now came from the rows or was queued above. Recorded
+      // in here: observers, which may park more, only run after this.
+      if (hasRows) {
+        const { pendingStructs, pendingDs } = doc.store
+        idbPersistence._savedPendingStructs = pendingStructs && pendingStructs.update
+        idbPersistence._savedPendingDs = pendingDs
+      }
     }, idbPersistence, false)
   } finally {
     reattach()
@@ -484,39 +387,43 @@ const applyStoredUpdates = (idbPersistence, rows) => {
 }
 
 /**
- * What hydration has to add to the stored `rows` so that they hold all of
- * `doc`, or null if they already do. Attaching a provider to a doc that was
- * persisted before (destroy and re-attach, a hot reload, ...) would otherwise
- * store one more full copy of it each time, all of which the next load reads
- * into memory.
+ * The part of the doc's state that `rows`, read from the updates store and
+ * not applied yet, do not hold: null when they hold all of it. Attaching to
+ * a doc loaded from elsewhere (e.g. a server) must not append another copy
+ * of the whole document on every page load.
  *
- * The state vector of the merged rows covers, per client, only the structs
- * from clock 0 up to the first gap, so everything it leaves out of the
- * encoded state is in the rows. An encoded state always carries the whole
- * delete set (and whatever Yjs has parked as pending), so "nothing is
- * missing" is not an empty update but the same bytes as the rows' own
- * remainder. A mere difference in encoding only costs a redundant row.
- *
- * Rows that cannot be decoded prove nothing: the full state is written.
+ * The state vector of the rows counts only structs stored without a gap, so
+ * everything else is encoded. An update carries all deletes of the doc, so
+ * one without structs is only written if it has deletes the rows lack.
  *
  * @param {Y.Doc} doc
  * @param {Array<Uint8Array>} rows
  * @return {Uint8Array|null}
  */
-const initialStateRow = (doc, rows) => {
-  const state = Y.encodeStateAsUpdate(doc)
-  if (state.length <= EMPTY_UPDATE_BYTES) return null
-  if (rows.length === 0 || state.length <= MIN_INITIAL_STATE_DIFF_BYTES) return state
-  try {
-    const stored = Y.mergeUpdates(rows)
-    const storedVector = Y.encodeStateVectorFromUpdate(stored)
-    const storedRest = Y.diffUpdate(stored, storedVector)
-    const missing = Y.encodeStateAsUpdate(doc, storedVector)
-    const covered = missing.length === storedRest.length && missing.every((byte, i) => byte === storedRest[i])
-    return covered ? null : missing
-  } catch (_err) {
-    return state
+const encodeUnstoredState = (doc, rows) => {
+  if (rows.length > 0 && doc.store.clients.size > 0) {
+    try {
+      const stored = Y.mergeUpdates(rows)
+      const diff = Y.encodeStateAsUpdate(doc, Y.encodeStateVectorFromUpdate(stored))
+      const { structs, ds } = Y.decodeUpdate(diff)
+      if (structs.length > 0) return diff
+      if (ds.clients.size === 0) return null
+      const storedDs = Y.decodeUpdate(stored).ds
+      const covered = Array.from(ds.clients).every(([client, deletes]) => {
+        const ranges = storedDs.clients.get(client) || []
+        let i = 0
+        return deletes.every(({ clock, len }) => {
+          while (i < ranges.length && ranges[i].clock + ranges[i].len < clock + len) i++
+          return i < ranges.length && ranges[i].clock <= clock
+        })
+      })
+      return covered ? null : diff
+    } catch (_) {
+      // An undecodable row: the whole state does not depend on any row.
+    }
   }
+  const state = Y.encodeStateAsUpdate(doc)
+  return state.length > EMPTY_UPDATE_BYTES ? state : null
 }
 
 /**
@@ -659,7 +566,7 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
     return rtop(updatesStore.getAll(idb.createIDBKeyRangeLowerBound(prevDbref, false))).then(newRows => {
       if (idbPersistence._destroyed) return
       applyStoredUpdates(idbPersistence, newRows)
-      if (!forceStore && cnt < PREFERRED_TRIM_SIZE && !deltaBytesExceeded(idbPersistence)) {
+      if (!forceStore && cnt < PREFERRED_TRIM_SIZE) {
         // Nothing to trim; just advance the cursor past what was applied.
         return getLastKey(updatesStore).then(lastKey => {
           if (idbPersistence._destroyed) return
@@ -681,11 +588,14 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
          */
         const fullConsolidation = () => {
           const fullState = Y.encodeStateAsUpdate(idbPersistence.doc)
+          // The callbacks below only need the size: capturing `fullState`
+          // would keep the O(document) buffer alive through delete and put.
+          const baseBytes = fullState.byteLength
           return rtop(updatesStore.add(fullState))
             .then(key => {
-              if (idbPersistence._destroyed) return
+              // Finish even if destroyed meanwhile: the added row commits
+              // anyway, beside every row it replaces.
               idbPersistence._dbref = key + 1
-              setStoredBytesOnCommit(idbPersistence, updatesStore.transaction, fullState.byteLength, 0)
               // The delete below drops every older row, corrupt ones too,
               // but only if it commits: an aborted transaction keeps them,
               // and the next trim must consolidate fully again.
@@ -697,7 +607,7 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
                   baseKey: key,
                   lastSegKey: key,
                   segBytes: 0,
-                  baseBytes: fullState.byteLength
+                  baseBytes
                 }, trimStateKey)))
             })
             .then(() => {
@@ -741,48 +651,62 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
           // (leftover tail from an earlier run) or be this provider's own
           // flushed rows; they are already in the doc, but still need
           // folding, so read them here.
-          return getAllKeysValues(updatesStore, idb.createIDBKeyRangeLowerBound(trimState.lastSegKey, true)).then(tail => {
+          return rtop(updatesStore.getAll(idb.createIDBKeyRangeLowerBound(trimState.lastSegKey, true))).then((/** @type {Array<Uint8Array>} */ tail) => {
             if (idbPersistence._destroyed) return
             if (tail.length === 0) {
-              // Another tab has already folded everything.
-              setStoredBytesOnCommit(idbPersistence, updatesStore.transaction, trimState.baseBytes, trimState.segBytes)
               return undefined
+            }
+            // Drops the raw tail first, so that it is not kept alive next to
+            // the encoded document.
+            const consolidateInstead = () => {
+              tail.length = 0
+              return fullConsolidation()
             }
             const budget = Math.max(idbPersistence._trimFullCompactBytes, trimState.baseBytes)
             // Count the tail at its stored size first: a merged row is
             // usually barely smaller (about 95% on typical tails), so this
             // settles most byte-triggered trims without merging. When it
             // does not, the exact check on the merged row below decides.
-            const tailBytes = tail.reduce((bytes, row) => bytes + row.v.byteLength, 0)
+            const tailBytes = tail.reduce((bytes, row) => bytes + row.byteLength, 0)
             if (trimState.segBytes + tailBytes >= budget) {
-              // Every exit to a full consolidation releases the rows first:
-              // it encodes a row as large as the document, and holding a
-              // tail of at least the budget next to it only raises the peak.
-              tail.length = 0
-              return fullConsolidation()
+              return consolidateInstead()
+            }
+            if (tail.length === 1) {
+              // Nothing to merge: rewriting the row would only copy it. Let
+              // it become the delta row where it is. It is the store's last
+              // row, and the row count (_dbsize, set above) is unchanged.
+              return getLastKey(updatesStore).then(key => {
+                if (idbPersistence._destroyed) return
+                idbPersistence._dbref = key + 1
+                return rtop(customStore.put({
+                  baseKey: trimState.baseKey,
+                  lastSegKey: key,
+                  segBytes: trimState.segBytes + tailBytes,
+                  baseBytes: trimState.baseBytes
+                }, trimStateKey))
+              })
             }
             /** @type {Uint8Array} */
             let merged
             try {
-              merged = tail.length === 1 ? tail[0].v : Y.mergeUpdates(tail.map(row => row.v))
+              merged = Y.mergeUpdates(tail)
             } catch (e) {
               // A corrupted row cannot be merged — fall back to a full
               // consolidation, which encodes the (valid) in-memory state
               // and deletes the bad row.
-              tail.length = 0
-              return fullConsolidation()
+              return consolidateInstead()
             }
             const segBytes = trimState.segBytes + merged.byteLength
             if (segBytes >= budget) {
-              tail.length = 0
-              return fullConsolidation()
+              return consolidateInstead()
             }
             return rtop(updatesStore.add(merged))
               .then(key => {
-                if (idbPersistence._destroyed) return
+                // Finish even if destroyed meanwhile (see fullConsolidation).
                 idbPersistence._dbref = key + 1
-                setStoredBytesOnCommit(idbPersistence, updatesStore.transaction, trimState.baseBytes, segBytes)
-                return rtop(updatesStore.delete(idb.createIDBKeyRangeBound(tail[0].k, tail[tail.length - 1].k, false, false)))
+                // Exactly the tail: nothing else can be written in between
+                // while this transaction is active.
+                return rtop(updatesStore.delete(idb.createIDBKeyRangeBound(trimState.lastSegKey, key, true, true)))
                   .then(() => rtop(customStore.put({
                     baseKey: trimState.baseKey,
                     lastSegKey: key,
@@ -854,10 +778,7 @@ export const readSnapshot = (name, { transactionRunner } = {}) => {
         if (rows.length === 0) {
           resolve(null)
         } else if (rows.length === 1) {
-          // The merge below allocates its result to size, but a lone row that
-          // was stored as a view still sits on the whole buffer: do not make
-          // the caller retain that.
-          resolve(withOwnBuffer(rows[0]))
+          resolve(rows[0])
         } else {
           resolve(Y.mergeUpdates(rows))
         }
@@ -872,21 +793,6 @@ export const readSnapshot = (name, { transactionRunner } = {}) => {
   }))
   return runTransaction(transactionRunner, work)
 }
-
-/**
- * `bytes` on a buffer of exactly its own size: itself when it already is, a
- * copy when it is a view on part of a larger buffer. Whoever holds or clones
- * such a view holds or clones the WHOLE buffer. (`new Uint8Array(view)` and
- * not `slice()`, which on a Node `Buffer` is just another view.) A detached
- * view passes through, for the consumer to reject.
- *
- * @param {Uint8Array} bytes
- * @return {Uint8Array}
- */
-const withOwnBuffer = bytes =>
-  bytes instanceof Uint8Array && bytes.byteLength !== bytes.buffer.byteLength
-    ? new Uint8Array(bytes)
-    : bytes
 
 /**
  * Write `update` as the COMPLETE content of database `name` using this
@@ -925,10 +831,13 @@ export const writeSnapshot = (name, update, { transactionRunner } = {}) => {
     try {
       const store = tx.objectStore(updatesStoreName)
       store.clear()
-      // Structured clone serializes a view's whole backing buffer, so a small
-      // slice of e.g. a network frame would persist all of the frame, and
-      // every later hydration would load it back.
-      store.add(withOwnBuffer(update))
+      // Structured clone stores the ENTIRE buffer behind a view (a sync message
+      // frame, a pooled Buffer), so store a tight copy of a partial view. Not
+      // slice(): Buffer overrides it to return another view. A detached buffer
+      // has length 0 on both sides and is still rejected by add().
+      store.add(ArrayBuffer.isView(update) && update.byteLength !== update.buffer.byteLength
+        ? new Uint8Array(update)
+        : update)
       // The tiered-trim bookkeeping refers to row keys that no longer exist;
       // drop it so the next trim re-establishes a fresh base row.
       tx.objectStore(customStoreName).delete(trimStateKey)
@@ -985,6 +894,16 @@ export class IndexeddbPersistence extends Observable {
      * consolidation that deletes it.
      */
     this._hasCorruptRows = false
+    /**
+     * The doc's parked updates (store.pendingStructs.update / pendingDs) as
+     * of the last load: buffered or stored already (see applyStoredUpdates).
+     * @type {Uint8Array|null}
+     */
+    this._savedPendingStructs = null
+    /**
+     * @type {Uint8Array|null}
+     */
+    this._savedPendingDs = null
     this._trimSegmentRows = trimSegmentRows
     this._trimFullCompactBytes = trimFullCompactBytes
     this._destroyed = false
@@ -1004,11 +923,6 @@ export class IndexeddbPersistence extends Observable {
      */
     this._failedFlushes = 0
     /**
-     * Bytes a failing flush's queue must hold before the doc is encoded to
-     * replace it (see `_collapseBacklog`): twice the last such state.
-     */
-    this._backlogCollapseBytes = 0
-    /**
      * Pending backoff timer after a failed flush. While it is armed, flush
      * scheduling is deferred to it so the backoff cannot be bypassed.
      * @type {any}
@@ -1018,6 +932,11 @@ export class IndexeddbPersistence extends Observable {
      * @type {Promise<any>|null}
      */
     this._flushPromise = null
+    /**
+     * The drain loop shared by concurrent flush() calls, while it runs.
+     * @type {Promise<void>|null}
+     */
+    this._drainPromise = null
     /**
      * Set while a flush waits for the transactionRunner to start its work:
      * concludes that attempt and returns its batch, so the work opens no
@@ -1064,7 +983,7 @@ export class IndexeddbPersistence extends Observable {
     /**
      * @type {Promise<IndexeddbPersistence>}
      */
-    this.whenSynced = promise.create(resolve => this.on('synced', () => resolve(this)))
+    this.whenSynced = promise.create(resolve => this.once('synced', () => resolve(this)))
 
     this._db.then(db => {
       this.db = db
@@ -1104,13 +1023,7 @@ export class IndexeddbPersistence extends Observable {
        * @param {Array<Uint8Array>} rows
        */
       const beforeApplyUpdatesCallback = (updatesStore, rows) => {
-        // The updates buffered so far are part of the state encoded here.
-        // Once it has committed they need no row of their own; until then
-        // they stay buffered for the writers that may have to do without
-        // hydration (an abort, pagehide, destroy()).
-        /** @type {Set<Uint8Array>|null} */
-        let covered = this._pendingUpdates.length > 0 ? new Set(this._pendingUpdates) : null
-        const initUpdate = initialStateRow(doc, rows)
+        const initUpdate = encodeUnstoredState(doc, rows)
         if (initUpdate !== null) {
           // Use the raw request instead of the lib0 promise wrapper: the
           // promise would be discarded, so a transaction failure would
@@ -1140,13 +1053,6 @@ export class IndexeddbPersistence extends Observable {
         tx.oncomplete = () => {
           hydrationTxState = 'complete'
           this._initialStatePending = false
-          if (covered !== null) {
-            // By identity: a flush or page-hide write may have taken some of
-            // them meanwhile, or put them back behind newer entries.
-            const written = covered
-            covered = null
-            this._pendingUpdates = this._pendingUpdates.filter(update => !written.has(update))
-          }
           if (deferredError !== null) {
             const { err } = deferredError
             deferredError = null
@@ -1156,7 +1062,6 @@ export class IndexeddbPersistence extends Observable {
         }
         tx.onabort = () => {
           hydrationTxState = 'aborted'
-          covered = null
           this._requeueInitialState()
           // Report the chain's failure if it already rejected (a failed
           // request), else what aborted the transaction (e.g. a commit-time
@@ -1201,11 +1106,11 @@ export class IndexeddbPersistence extends Observable {
     }, err => {
       // Opening the database failed (backing store error, storage disabled,
       // no IndexedDB, ...). Surface it instead of leaving an unhandled
-      // rejection. 'synced' never fires, and as the open is not retried
-      // nothing can ever write an update: stop collecting them, or the buffer
-      // would grow with every edit until destroy() (and Yjs would encode
-      // each edit just for it). Their content is still in the doc.
-      this.doc.off('update', this._storeUpdate)
+      // rejection. There is no connection to flush to and the open is not
+      // retried, so 'synced' never fires and nothing can ever drain the
+      // buffer: stop listening and drop it, instead of holding every later
+      // update in memory for as long as the doc lives.
+      doc.off('update', this._storeUpdate)
       this._pendingUpdates = []
       if (!this._destroyed) {
         this.emit('error', [err])
@@ -1226,19 +1131,18 @@ export class IndexeddbPersistence extends Observable {
      */
     this._trimFailures = 0
     /**
-     * Size of the base row, as of this provider's last committed trim (0
-     * until then), and bytes written on top of it since: what
-     * `deltaBytesExceeded` compares.
-     */
-    this._baseBytes = 0
-    this._deltaBytes = 0
-    /**
      * @param {Uint8Array} update
      * @param {any} origin
      */
     this._storeUpdate = (update, origin) => {
       if (origin !== this) {
         this._pendingUpdates.push(update)
+        // Only while nothing drains the buffer: a burst of edits on a healthy
+        // provider is written by the flush queued for the end of this task.
+        if (this._pendingUpdates.length > MAX_BUFFERED_UPDATES &&
+          (!this.db || this._writing || this._retryTimeoutId !== null || this.writeDebounceMs > 0)) {
+          this._mergePendingUpdates()
+        }
         this._scheduleFlush()
       }
     }
@@ -1268,12 +1172,7 @@ export class IndexeddbPersistence extends Observable {
         // out of the buffer, and it never runs once the page is gone: write
         // that batch here, ahead of the updates that build on it. (On a
         // destroyed instance, destroy() waits for that flush instead.)
-        const queued = this._takeQueuedFlush()
-        this._pendingUpdates = queued.concat(this._pendingUpdates)
-        // The flush's work still sits in the runner's queue and closes over
-        // this array. It never reads it again, but would keep the updates
-        // alive, long after they are written, until the runner gets to it.
-        queued.length = 0
+        this._pendingUpdates = this._takeQueuedFlush().concat(this._pendingUpdates)
       }
       if (this._pendingUpdates.length === 0) {
         return Promise.resolve()
@@ -1310,10 +1209,8 @@ export class IndexeddbPersistence extends Observable {
       try {
         const { tx, requests, addError } = addBatch(this, () => db.transaction([updatesStoreName], 'readwrite'), batch)
         tx.oncomplete = () => {
-          // Arms the trim too: a page that was only hidden, or comes back
-          // from the back/forward cache, lives on, and with a long
-          // `writeDebounceMs` these can be the only writes that ever commit.
-          this._onBatchCommitted(batch, requests)
+          this._dbsize += batch.length
+          advanceCursorPastOwnRows(this, requests)
           // Writes work again: end a failure episode, as a flush commit
           // does, instead of leaving updates that arrived meanwhile to a
           // backoff of up to MAX_RETRY_BACKOFF_MS.
@@ -1343,34 +1240,34 @@ export class IndexeddbPersistence extends Observable {
       addEventListener('pagehide', this._unloadListener)
     }
     if (typeof document !== 'undefined') {
-      // Whether a hide write is waiting for the transactionRunner. It writes
-      // whatever is buffered once it starts, so one is enough: queueing
-      // another on every tab switch would pile them up, each holding this
-      // provider and its doc, for as long as the runner is busy.
-      let hideWriteQueued = false
+      /**
+       * The write queued in the transactionRunner but not started yet. It
+       * writes whatever is buffered when it starts, so hiding the page again
+       * behind a busy runner needs no second one. Compared by identity: a
+       * late start or outcome of an earlier write must not clear a newer one.
+       *
+       * @type {(() => Promise<void>)|null}
+       */
+      let queuedWrite = null
       this._visibilityListener = () => {
-        if (document.visibilityState === 'hidden' && !hideWriteQueued) {
-          // Nothing buffered and no flush that is still waiting for the runner
-          // or could hand its batch back: don't queue a job (closures and
-          // promises, and a lock request with a mutex runner) that finds
-          // nothing to write. An app with a provider per subdocument would
-          // queue one for every idle provider on every tab switch.
-          if (this._pendingUpdates.length === 0 && !this._writing) return
+        if (document.visibilityState === 'hidden' && queuedWrite === null) {
           // Unlike pagehide, a tab switch can wait for the transactionRunner
           // (without one this still writes synchronously). The updates stay
           // buffered until the write starts, so a pagehide that fires while
           // the runner is busy still writes them itself. A write the runner
           // starts only after destroy() leaves them to destroy()'s final
           // write, which destroy() waits for and whose failure it reports.
-          hideWriteQueued = true
-          transactWrite(this, () => {
-            hideWriteQueued = false
+          const write = () => {
+            onDequeued()
             return this._destroyed ? Promise.resolve() : this._unloadListener()
-          }).then(() => {
-            // Also when the runner settled without running the work.
-            hideWriteQueued = false
-          }, err => {
-            hideWriteQueued = false
+          }
+          const onDequeued = () => {
+            if (queuedWrite === write) queuedWrite = null
+          }
+          queuedWrite = write
+          // The runner may also settle without ever starting the write.
+          transactWrite(this, write).then(onDequeued, err => {
+            onDequeued()
             if (!this._destroyed) {
               this.emit('error', [err])
             }
@@ -1379,6 +1276,22 @@ export class IndexeddbPersistence extends Observable {
       }
       document.addEventListener('visibilitychange', this._visibilityListener)
     }
+  }
+
+  /**
+   * Replaces the buffered updates with one that holds all of them. An update
+   * that cannot be merged (e.g. an app transferred its buffer) is still in
+   * the doc, as is every other buffered one: buffer the doc's state instead.
+   */
+  _mergePendingUpdates () {
+    /** @type {Uint8Array} */
+    let merged
+    try {
+      merged = Y.mergeUpdates(this._pendingUpdates)
+    } catch (e) {
+      merged = Y.encodeStateAsUpdate(this.doc)
+    }
+    this._pendingUpdates = [merged]
   }
 
   _scheduleFlush () {
@@ -1405,48 +1318,16 @@ export class IndexeddbPersistence extends Observable {
   /**
    * Re-buffer the content the doc held before this provider attached when
    * the hydration transaction will not commit it (failed, aborted, or cut
-   * short by teardown), ahead of the updates that build on it. Without it,
-   * rows written by this client cannot be applied on reload. No-op once the
-   * initial state is committed or already re-buffered.
-   *
-   * The state is encoded now, so it covers every update already buffered: it
-   * replaces them instead of being held, and stored, next to a second copy
-   * of their content.
+   * short by teardown). Without it, rows written by this client cannot be
+   * applied on reload. The whole doc state (which includes updates parked in
+   * doc.store.pendingStructs / pendingDs) covers every buffered update, so it
+   * replaces them. No-op once the initial state is committed or already
+   * re-buffered.
    */
   _requeueInitialState () {
     if (!this._initialStatePending) return
     this._initialStatePending = false
     this._pendingUpdates = [Y.encodeStateAsUpdate(this.doc)]
-  }
-
-  /**
-   * Bound the queue while writes keep failing. It would otherwise grow by one
-   * Uint8Array per edit, content the doc has since overwritten and
-   * garbage-collected included, and every retry would clone all of it again.
-   * The doc's state covers every queued update (`addBatch` and destroy()
-   * substitute it too), so it can take the queue's place.
-   *
-   * It only does if it is no larger than the updates it replaces: writes may
-   * be failing for lack of quota, and must not get harder to complete. The
-   * doc is not encoded again until the queue holds twice as many bytes as
-   * the last state, so a small backlog on a large doc does not encode the
-   * doc on every retry.
-   */
-  _collapseBacklog () {
-    const rows = this._pendingUpdates.length
-    const bytes = this._pendingUpdates.reduce((sum, update) => sum + update.byteLength, 0)
-    if (
-      rows < 2 || bytes < this._backlogCollapseBytes ||
-      bytes + rows * QUEUED_UPDATE_OVERHEAD_BYTES < MIN_BACKLOG_COLLAPSE_BYTES
-    ) return
-    try {
-      const state = Y.encodeStateAsUpdate(this.doc)
-      this._backlogCollapseBytes = 2 * state.byteLength
-      if (state.byteLength <= bytes) this._pendingUpdates = [state]
-    } catch (e) {
-      // Only an optimization: keep the queue, and let the caller go on to
-      // arm the retry that writes it.
-    }
   }
 
   /**
@@ -1464,7 +1345,6 @@ export class IndexeddbPersistence extends Observable {
   _onFlushFailed (batch, err) {
     this._failedFlushes++
     this._pendingUpdates = batch.concat(this._pendingUpdates)
-    this._collapseBacklog()
     this._writing = false
     this._flushPromise = null
     // Isolated: a throwing listener must not skip arming the retry below or
@@ -1515,6 +1395,11 @@ export class IndexeddbPersistence extends Observable {
     // flush()/destroy() stop waiting for it, and its late outcome be handled
     // a second time. The runner settling only concludes an attempt whose
     // transaction never got under way.
+    //
+    // The transactionRunner may keep the work (a queue with history, a promise
+    // that never settles), so whatever concludes the attempt also empties
+    // `batch`. Only this attempt owns that array: a failure and the page-hide
+    // write get the updates in a new one.
     let concluded = false
     let txUnderWay = false
     /** @type {() => void} */
@@ -1528,7 +1413,7 @@ export class IndexeddbPersistence extends Observable {
       if (concluded) return
       concluded = true
       this._takeQueuedFlush = null
-      this._onFlushFailed(batch, err)
+      this._onFlushFailed(batch.splice(0), err)
       onConcluded()
     }
     // pagehide cannot wait for the runner: until the transaction is under
@@ -1540,7 +1425,7 @@ export class IndexeddbPersistence extends Observable {
       this._writing = false
       this._flushPromise = null
       onConcluded()
-      return batch
+      return batch.splice(0)
     }
     transactWrite(this, () => new Promise(resolve => {
       // The runner settled without running this work and runs it only now
@@ -1551,8 +1436,6 @@ export class IndexeddbPersistence extends Observable {
         resolve(undefined)
         return
       }
-      // Without a debounce the updates of one task still get a row each.
-      if (this.writeDebounceMs > 0) mergeBatch(batch)
       /**
        * @type {ReturnType<typeof addBatch>}
        */
@@ -1568,11 +1451,28 @@ export class IndexeddbPersistence extends Observable {
       tx.oncomplete = () => {
         concluded = true
         this._retryCount = 0
-        this._onBatchCommitted(batch, requests)
+        this._dbsize += batch.length
+        batch.length = 0
+        advanceCursorPastOwnRows(this, requests)
         this._writing = false
         this._flushPromise = null
         if (this._pendingUpdates.length > 0) {
           this._scheduleFlush()
+        }
+        // Schedule a compaction if none is pending yet. Don't reset a
+        // pending timer: under sustained writes that would postpone the trim
+        // indefinitely and let the store grow without bound. While trims
+        // keep failing (e.g. a QuotaExceededError at commit), back off
+        // instead of retrying after every flush: each attempt redoes the
+        // trim, re-reading and re-merging the rows written since the last
+        // committed trim (re-applying those other tabs wrote) or, for a
+        // full consolidation, re-encoding the whole doc.
+        if (!this._destroyed && this._dbsize >= PREFERRED_TRIM_SIZE && this._storeTimeoutId === null) {
+          const backoff = Math.pow(2, Math.min(this._trimFailures, MAX_TRIM_BACKOFF_EXPONENT))
+          this._storeTimeoutId = setTimeout(() => {
+            this._storeTimeoutId = null
+            this._trim()
+          }, this._storeTimeout * backoff)
         }
         onConcluded()
         resolve(undefined)
@@ -1615,35 +1515,7 @@ export class IndexeddbPersistence extends Observable {
   }
 
   /**
-   * Account for a batch of buffered updates that has committed, and arm a
-   * trim if the store is due for one and none is pending yet. Don't reset a
-   * pending timer: under sustained writes that would postpone the trim
-   * indefinitely and let the store grow without bound. While trims keep
-   * failing (e.g. a QuotaExceededError at commit), back off instead of
-   * retrying after every write: each attempt redoes the trim, re-reading and
-   * re-merging the rows written since the last committed trim (re-applying
-   * those other tabs wrote) or, for a full consolidation, re-encoding the
-   * whole doc.
-   *
-   * @param {Array<Uint8Array>} batch
-   * @param {Array<IDBRequest<IDBValidKey>>} requests See `addBatch`
-   */
-  _onBatchCommitted (batch, requests) {
-    this._dbsize += batch.length
-    this._deltaBytes += batch.reduce((bytes, update) => bytes + update.byteLength, 0)
-    advanceCursorPastOwnRows(this, requests)
-    if (this._destroyed || this._storeTimeoutId !== null) return
-    if (this._dbsize < PREFERRED_TRIM_SIZE && !deltaBytesExceeded(this)) return
-    const backoff = Math.pow(2, Math.min(this._trimFailures, MAX_TRIM_BACKOFF_EXPONENT))
-    this._storeTimeoutId = setTimeout(() => {
-      this._storeTimeoutId = null
-      this._trim()
-    }, this._storeTimeout * backoff)
-  }
-
-  /**
-   * The trim a flush arms once the store holds PREFERRED_TRIM_SIZE rows, or
-   * more bytes than its budget (see `deltaBytesExceeded`).
+   * The trim a flush arms once the store holds PREFERRED_TRIM_SIZE rows.
    * A failed attempt counts once towards `_trimFailures`, whether the
    * transaction's 'abort' reports it (the only report when a
    * transactionRunner resolves before the commit) or the rejection does (a
@@ -1698,13 +1570,31 @@ export class IndexeddbPersistence extends Observable {
    * persistent failure it keeps retrying, so callers that need a bound
    * should race it against a deadline.
    *
+   * Concurrent calls share one drain loop (and its backoff) instead of each
+   * polling with timers of their own, which would pile up while writes fail.
+   *
    * A debounce timer that is already scheduled is left to fire: its
    * `_flush()` no-ops once the queue has been drained here, or while a
    * backoff retry is armed.
    *
    * @return {Promise<void>}
    */
-  async flush () {
+  flush () {
+    if (this._drainPromise === null) {
+      this._drainPromise = this._drain().catch(err => {
+        this._drainPromise = null
+        throw err
+      })
+    }
+    return this._drainPromise
+  }
+
+  /**
+   * The loop behind flush(); at most one runs at a time.
+   *
+   * @return {Promise<void>}
+   */
+  async _drain () {
     await this._db
     let exhaustedFailures = 0
     /**
@@ -1739,7 +1629,12 @@ export class IndexeddbPersistence extends Observable {
         await Promise.all(this._unloadWrites)
         continue
       }
-      if (this._destroyed || this._pendingUpdates.length === 0) return
+      if (this._destroyed || this._pendingUpdates.length === 0) {
+        // Cleared in the same tick as the check: a flush() for an update
+        // buffered from here on must start a new loop, not join this one.
+        this._drainPromise = null
+        return
+      }
       if (this._retryTimeoutId !== null) {
         if (this._retryCount <= this._maxRetries) {
           // A backoff retry is armed (see `_onFlushFailed`) — wait for its
@@ -1805,18 +1700,18 @@ export class IndexeddbPersistence extends Observable {
       .then(() => this._db.then(() => {}, () => {}))
       .then(() => {
         const db = this.db
-        // Content the hydration did not get to commit is covered by the full
-        // state written below: 'synced' only follows once the hydration has
-        // committed or re-buffered it. Re-buffering it here as well would
-        // encode the whole doc a second time, and a hydration that aborts
-        // after this point would do so for a queue nothing writes any more.
-        this._initialStatePending = false
-        if (!this.synced) {
+        if (this.synced) {
+          // Hydration may have been cut short before committing the initial
+          // state: write it with the final batch.
+          if (db) this._requeueInitialState()
+        } else if (db) {
           // The initial sync did not complete, so its initial-state write
           // (see beforeApplyUpdatesCallback) may be missing, and updates made
           // on top of that state (buffered or already flushed) would not
           // decode without it. Write the whole doc state instead; it covers
-          // every buffered update.
+          // every buffered update and the initial state, which is therefore
+          // not re-queued (that would encode the whole doc a second time).
+          this._initialStatePending = false
           const initUpdate = Y.encodeStateAsUpdate(this.doc)
           if (initUpdate.length > EMPTY_UPDATE_BYTES) {
             this._pendingUpdates = [initUpdate]
@@ -1853,6 +1748,12 @@ export class IndexeddbPersistence extends Observable {
       })
       .then(() => this._db.then(db => { db.close() }, () => {}))
       .then(() => {
+        // An app may keep the destroyed provider around: don't let it retain
+        // update bytes (e.g. what could not be written because opening the
+        // database failed) or the closed connection.
+        this._pendingUpdates = []
+        this._takeQueuedFlush = null
+        this.db = null
         super.destroy()
       })
     return this._destroyPromise

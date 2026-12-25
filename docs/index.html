@@ -467,7 +467,7 @@ provider.on('synced', () => {
         
         <div class="api-entry">
           <div class="api-sig">new IndexeddbPersistence(docName: string, ydoc: Y.Doc, options?: { writeDebounceMs?: number, durability?: 'default' | 'relaxed', transactionRunner?: &lt;T&gt;(work: () =&gt; Promise&lt;T&gt;) =&gt; Promise&lt;T&gt;, maxRetries?: number, trimSegmentRows?: number, trimFullCompactBytes?: number })</div>
-          <p>Creates a persistence provider instance. <code>docName</code> acts as the unique IndexedDB database store key. The optional <code>writeDebounceMs</code> sets the aggregation window (defaults to <code>0</code>, which schedules flushes immediately on the next microtask); with a window, every 100 updates of a batch are merged into one row. <code>durability</code> (default <code>'default'</code>) is passed to IndexedDB transactions; <code>'relaxed'</code> can significantly improve write throughput. <code>transactionRunner</code> wraps every internal write transaction except the immediate <code>pagehide</code> write, e.g. to serialize writes across databases with a global lock. <code>maxRetries</code> (default <code>5</code>) is the number of exponential-backoff retries of a failed write before <code>retry-exhausted</code> is emitted. <code>trimSegmentRows</code> (default <code>24</code>) and <code>trimFullCompactBytes</code> (default 1&nbsp;MiB) bound how many delta rows and bytes the tiered trim accumulates before it forces a full consolidation of the updates store. A trim runs once the store holds 500 rows, or once the rows on top of the consolidated one hold more bytes than both <code>trimFullCompactBytes</code> and that row.</p>
+          <p>Creates a persistence provider instance. <code>docName</code> acts as the unique IndexedDB database store key. The optional <code>writeDebounceMs</code> sets the aggregation window (defaults to <code>0</code>, which schedules flushes immediately on the next microtask). <code>durability</code> (default <code>'default'</code>) is passed to IndexedDB transactions; <code>'relaxed'</code> can significantly improve write throughput. <code>transactionRunner</code> wraps every internal write transaction except the immediate <code>pagehide</code> write, e.g. to serialize writes across databases with a global lock. <code>maxRetries</code> (default <code>5</code>) is the number of exponential-backoff retries of a failed write before <code>retry-exhausted</code> is emitted. <code>trimSegmentRows</code> (default <code>24</code>) and <code>trimFullCompactBytes</code> (default 1&nbsp;MiB) bound how many delta rows and bytes the tiered trim accumulates before it forces a full consolidation of the updates store.</p>
         </div>
 
         <div class="api-entry">
@@ -482,7 +482,7 @@ provider.on('synced', () => {
 
         <div class="api-entry">
           <div class="api-sig">provider.on('error', (err: Error) => void)</div>
-          <p>Emitted when a transaction or query fails (e.g. storage is full). Failed updates are preserved in memory and retried with exponential backoff (200ms, 400ms, 800ms, ...); a large backlog that has outgrown the document's encoded state is replaced by it. After <code>maxRetries</code> failures (5 by default) the <code>retry-exhausted</code> event is emitted once; retrying then continues with the backoff capped at 30&nbsp;s until a write succeeds. A stored update row that cannot be decoded is skipped and reported here; the remaining content still loads, <code>synced</code> still fires, and the next trim consolidates fully, deleting the bad row. If the database cannot be opened at all, the provider stops collecting updates; create a new one to try again.</p>
+          <p>Emitted when a transaction or query fails (e.g. storage is full). Failed updates are preserved in memory and retried with exponential backoff (200ms, 400ms, 800ms, ...). After <code>maxRetries</code> failures (5 by default) the <code>retry-exhausted</code> event is emitted once; retrying then continues with the backoff capped at 30&nbsp;s until a write succeeds. A stored update row that cannot be decoded is skipped and reported here; the remaining content still loads, <code>synced</code> still fires, and the next trim consolidates fully, deleting the bad row.</p>
         </div>
 
         <div class="api-entry">
@@ -530,7 +530,7 @@ provider.on('synced', () => {
         <span class="badge badge-live">Interactive</span>
       </div>
       
-      <p>Simulate document edits under different load configurations to see how the single-in-flight batched writer behaves visually. (Not shown: once the store exceeds 500 rows or its byte budget, the real provider compacts it about a second later by merging all rows into a single document snapshot.)</p>
+      <p>Simulate document edits under different load configurations to see how the single-in-flight batched writer behaves visually. (Not shown: once the store exceeds 500 rows, the real provider compacts it about a second later by merging all rows into a single document snapshot.)</p>
 
       <div class="sim-controls">
         <div class="form-group">

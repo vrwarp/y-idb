@@ -11,8 +11,8 @@
  * hydrated or last trimmed. Those updates are already in the doc: applying
  * them changes nothing, but each row is still cloned out of IndexedDB,
  * decoded, and every struct goes through the struct-store lookups. The
- * incremental trim then reads the same rows a second time (getAllKeys +
- * getAll over the tail) to merge them into a delta row.
+ * incremental trim then reads the same rows a second time (getAll
+ * over the tail) to merge them into a delta row.
  *
  * Runs the versicle workload (./versicle-workload.mjs, deterministic seed)
  * with the REAL provider on fake-indexeddb and counts, per trim:
