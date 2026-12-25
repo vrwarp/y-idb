@@ -26,7 +26,8 @@ export const testMemoryBenchReportsEveryPhase = async _tc => {
   const bench = path.join(path.dirname(path.resolve(process.argv[1])), '..', 'benchmarks', 'memory.mjs')
   /** @type {string} */
   const stdout = await new Promise((resolve, reject) => {
-    cp.execFile(process.execPath, [bench], {
+    // The same flags as the npm script; the bench refuses to run without them.
+    cp.execFile(process.execPath, ['--expose-gc', '--single-threaded-gc', bench], {
       env: { ...process.env, MEMORY_SCALE: '0.02', MEMORY_JSON: '1', MEMORY_LIB: '' }
     }, (err, out, errOut) => {
       if (err) {

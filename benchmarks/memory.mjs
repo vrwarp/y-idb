@@ -60,8 +60,6 @@
 import 'fake-indexeddb/auto'
 import FDBDatabase from 'fake-indexeddb/lib/FDBDatabase'
 import * as Y from 'yjs'
-import v8 from 'node:v8'
-import vm from 'node:vm'
 
 const LIB = process.env.MEMORY_LIB || '../src/y-idb.js'
 const SCALE = Number(process.env.MEMORY_SCALE || 1)
@@ -75,10 +73,15 @@ const scaled = (n) => Math.max(1, Math.round(n * SCALE))
 const fmtBytes = (n) => Math.abs(n) >= 1048576 ? (n / 1048576).toFixed(2) + ' MB' : (n / 1024).toFixed(1) + ' KB'
 
 // One GC thread: buffers are freed before gc() returns, and a busy machine
-// does not stall it.
-v8.setFlagsFromString('--single-threaded-gc')
-v8.setFlagsFromString('--expose-gc')
-const gc = globalThis.gc || vm.runInNewContext('gc')
+// does not stall it. Node has to be launched with these flags: turning
+// --single-threaded-gc on from here crashes Node 20 if V8 has already started
+// a concurrent mark.
+const GC_FLAGS = ['--expose-gc', '--single-threaded-gc']
+if (!GC_FLAGS.every(flag => process.execArgv.includes(flag))) {
+  console.error(`Run this with: npm run bench:memory (node ${GC_FLAGS.join(' ')} benchmarks/memory.mjs)`)
+  process.exit(1)
+}
+const gc = globalThis.gc
 
 // --- Virtual clock (see ./flush-failure.mjs) --------------------------------
 const realSetImmediate = globalThis.setImmediate
