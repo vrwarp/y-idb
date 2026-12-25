@@ -48,6 +48,20 @@ export const MAX_RETRY_BACKOFF_MS = 30_000
 const RETRY_BACKOFF_BASE_MS = 100
 
 /**
+ * Estimated memory held by the queue of a failing flush from which on it is
+ * worth replacing with the doc's state (see `_collapseBacklog`). High enough
+ * that a short failure never encodes the whole doc.
+ */
+const MIN_BACKLOG_COLLAPSE_BYTES = 262_144
+
+/**
+ * Approximate heap cost of one queued update besides its bytes (the
+ * Uint8Array, its ArrayBuffer and the backing store). For keystroke-sized
+ * updates it is nearly all of the backlog's memory.
+ */
+const QUEUED_UPDATE_OVERHEAD_BYTES = 300
+
+/**
  * Byte length of the update Yjs encodes for an empty document: a state that
  * holds no content, so there is nothing worth writing.
  */
@@ -903,6 +917,11 @@ export class IndexeddbPersistence extends Observable {
      */
     this._failedFlushes = 0
     /**
+     * Bytes a failing flush's queue must hold before the doc is encoded to
+     * replace it (see `_collapseBacklog`): twice the last such state.
+     */
+    this._backlogCollapseBytes = 0
+    /**
      * Pending backoff timer after a failed flush. While it is armed, flush
      * scheduling is deferred to it so the backoff cannot be bypassed.
      * @type {any}
@@ -1263,6 +1282,36 @@ export class IndexeddbPersistence extends Observable {
   }
 
   /**
+   * Bound the queue while writes keep failing. It would otherwise grow by one
+   * Uint8Array per edit, content the doc has since overwritten and
+   * garbage-collected included, and every retry would clone all of it again.
+   * The doc's state covers every queued update (`addBatch` and destroy()
+   * substitute it too), so it can take the queue's place.
+   *
+   * It only does if it is no larger than the updates it replaces: writes may
+   * be failing for lack of quota, and must not get harder to complete. The
+   * doc is not encoded again until the queue holds twice as many bytes as
+   * the last state, so a small backlog on a large doc does not encode the
+   * doc on every retry.
+   */
+  _collapseBacklog () {
+    const rows = this._pendingUpdates.length
+    const bytes = this._pendingUpdates.reduce((sum, update) => sum + update.byteLength, 0)
+    if (
+      rows < 2 || bytes < this._backlogCollapseBytes ||
+      bytes + rows * QUEUED_UPDATE_OVERHEAD_BYTES < MIN_BACKLOG_COLLAPSE_BYTES
+    ) return
+    try {
+      const state = Y.encodeStateAsUpdate(this.doc)
+      this._backlogCollapseBytes = 2 * state.byteLength
+      if (state.byteLength <= bytes) this._pendingUpdates = [state]
+    } catch (e) {
+      // Only an optimization: keep the queue, and let the caller go on to
+      // arm the retry that writes it.
+    }
+  }
+
+  /**
    * Recover from a failed flush attempt: re-buffer the batch, surface the
    * error, and schedule a retry with exponential backoff, capped at
    * MAX_RETRY_BACKOFF_MS. 'retry-exhausted' is emitted once `maxRetries`
@@ -1277,6 +1326,7 @@ export class IndexeddbPersistence extends Observable {
   _onFlushFailed (batch, err) {
     this._failedFlushes++
     this._pendingUpdates = batch.concat(this._pendingUpdates)
+    this._collapseBacklog()
     this._writing = false
     this._flushPromise = null
     // Isolated: a throwing listener must not skip arming the retry below or
