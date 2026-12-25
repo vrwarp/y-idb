@@ -69,18 +69,44 @@ const rtop = request => promise.create((resolve, reject) => {
 })
 
 /**
+ * Close the connection when another one wants to upgrade or delete the
+ * database, which has to wait until then. Shared by every connection: a
+ * closure made in `openDatabase` would keep the open request alive with it.
+ *
+ * @param {Event} event
+ */
+const closeOnVersionChange = event => {
+  /** @type {IDBDatabase} */ (event.target).close()
+}
+
+/**
  * Open (creating it on first use) database `name` with this module's store
  * layout: an autoIncrement updates store and a custom key-value store.
+ *
+ * Not lib0's `openDB`: that adds a window 'unload' listener per call which it
+ * never removes, so every provider and every snapshot call would keep its
+ * closed connection in memory for as long as the page lives, and the
+ * listener alone can keep a page out of the back/forward cache. The browser
+ * closes the connections of a page that goes away by itself.
  *
  * @param {string} name
  * @return {Promise<IDBDatabase>}
  */
-const openDatabase = name => idb.openDB(name, db =>
-  idb.createStores(db, [
+const openDatabase = name => promise.create((resolve, reject) => {
+  // Inside the promise, so that a throw (no IndexedDB at all, storage access
+  // denied) is a rejection like any other failed open.
+  const request = indexedDB.open(name)
+  request.onupgradeneeded = () => idb.createStores(request.result, [
     [updatesStoreName, { autoIncrement: true }],
     [customStoreName]
   ])
-)
+  request.onerror = () => reject(/** @type {DOMException} */ (request.error))
+  request.onsuccess = () => {
+    const db = request.result
+    db.onversionchange = closeOnVersionChange
+    resolve(db)
+  }
+})
 
 /**
  * @param {IDBObjectStore} store
