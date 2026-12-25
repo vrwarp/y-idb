@@ -52,10 +52,12 @@ that identifies this document. In most cases, you want to use the same identifie
 that is used as the room-name in the connection provider.
 
 <b>Tiered trim.</b> When the updates store reaches
-<code>PREFERRED_TRIM_SIZE</code> (500) rows, the provider trims it. The
-common trim is <i>incremental</i>: the fresh tail of rows is folded into
-ONE delta row with <code>Y.mergeUpdates</code> — O(new updates) work — so
-trim latency and bytes written stay flat as the document ages. A <i>full
+<code>PREFERRED_TRIM_SIZE</code> (500) rows, or the rows on top of the base
+row outgrow the byte budget below (e.g. a large value that is overwritten
+again and again), the provider trims it. The common trim is
+<i>incremental</i>: the fresh tail of rows is folded into ONE delta row
+with <code>Y.mergeUpdates</code> — O(new updates) work — so trim latency
+and bytes written stay flat as the document ages. A <i>full
 consolidation</i> (re-encode the whole document into a single row, which
 also drops content Yjs has garbage-collected in memory) runs only when
 delta rows have accumulated: when the trim would write the
@@ -138,10 +140,13 @@ is found for the given doc name.
   <dd>
 The "error" event is fired when a database transaction or operation fails
 (e.g. QuotaExceededError, aborted transaction). Failed update batches are
-kept in memory and retried; while the database keeps failing, unwritten
-updates accumulate in memory until a write succeeds or the provider is
-destroyed. A stored update row that cannot be decoded (storage corruption,
-a bad <code>writeSnapshot</code> payload) is skipped and reported here; the
+kept in memory and retried until a write succeeds or the provider is
+destroyed. While the database keeps failing, a large backlog that has
+outgrown the document's encoded state is replaced by it. If the database
+cannot be opened at all, nothing can be persisted: the provider stops
+collecting updates, and a new one has to be created to try again. A stored
+update row that cannot be decoded (storage corruption, a bad
+<code>writeSnapshot</code> payload) is skipped and reported here; the
 remaining content still loads, "synced" still fires, and the next trim
 consolidates fully, deleting the bad row.
   </dd>
