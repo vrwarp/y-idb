@@ -1228,15 +1228,28 @@ export class IndexeddbPersistence extends Observable {
       addEventListener('pagehide', this._unloadListener)
     }
     if (typeof document !== 'undefined') {
+      // Whether a hide write is waiting for the transactionRunner. It writes
+      // whatever is buffered once it starts, so one is enough: queueing
+      // another on every tab switch would pile them up, each holding this
+      // provider and its doc, for as long as the runner is busy.
+      let hideWriteQueued = false
       this._visibilityListener = () => {
-        if (document.visibilityState === 'hidden') {
+        if (document.visibilityState === 'hidden' && !hideWriteQueued) {
           // Unlike pagehide, a tab switch can wait for the transactionRunner
           // (without one this still writes synchronously). The updates stay
           // buffered until the write starts, so a pagehide that fires while
           // the runner is busy still writes them itself. A write the runner
           // starts only after destroy() leaves them to destroy()'s final
           // write, which destroy() waits for and whose failure it reports.
-          transactWrite(this, () => this._destroyed ? Promise.resolve() : this._unloadListener()).catch(err => {
+          hideWriteQueued = true
+          transactWrite(this, () => {
+            hideWriteQueued = false
+            return this._destroyed ? Promise.resolve() : this._unloadListener()
+          }).then(() => {
+            // Also when the runner settled without running the work.
+            hideWriteQueued = false
+          }, err => {
+            hideWriteQueued = false
             if (!this._destroyed) {
               this.emit('error', [err])
             }
