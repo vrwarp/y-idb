@@ -1787,17 +1787,18 @@ export class IndexeddbPersistence extends Observable {
       .then(() => this._db.then(() => {}, () => {}))
       .then(() => {
         const db = this.db
-        if (db) {
-          // Hydration may have been cut short before committing the initial
-          // state: write it with the final batch.
-          this._requeueInitialState()
-        }
+        // Content the hydration did not get to commit is covered by the full
+        // state written below: 'synced' only follows once the hydration has
+        // committed or re-buffered it. Re-buffering it here as well would
+        // encode the whole doc a second time, and a hydration that aborts
+        // after this point would do so for a queue nothing writes any more.
+        this._initialStatePending = false
         if (!this.synced) {
           // The initial sync did not complete, so its initial-state write
           // (see beforeApplyUpdatesCallback) may be missing, and updates made
           // on top of that state (buffered or already flushed) would not
           // decode without it. Write the whole doc state instead; it covers
-          // every buffered update (and the re-queued initial state).
+          // every buffered update.
           const initUpdate = Y.encodeStateAsUpdate(this.doc)
           if (initUpdate.length > EMPTY_UPDATE_BYTES) {
             this._pendingUpdates = [initUpdate]
