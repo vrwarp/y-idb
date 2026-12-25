@@ -1215,6 +1215,18 @@ export class IndexeddbPersistence extends Observable {
         tx.oncomplete = () => {
           this._dbsize += batch.length
           advanceCursorPastOwnRows(this, requests)
+          // A page that was only hidden, or comes back from the back/forward
+          // cache, lives on. With a long `writeDebounceMs` these writes can
+          // be the only ones that ever commit rows, so they arm the trim as
+          // a flush commit does (see `_flush`); otherwise the store, and the
+          // memory it takes to load it, would grow without bound.
+          if (!this._destroyed && this._dbsize >= PREFERRED_TRIM_SIZE && this._storeTimeoutId === null) {
+            const backoff = Math.pow(2, Math.min(this._trimFailures, MAX_TRIM_BACKOFF_EXPONENT))
+            this._storeTimeoutId = setTimeout(() => {
+              this._storeTimeoutId = null
+              this._trim()
+            }, this._storeTimeout * backoff)
+          }
           // Writes work again: end a failure episode, as a flush commit
           // does, instead of leaving updates that arrived meanwhile to a
           // backoff of up to MAX_RETRY_BACKOFF_MS.

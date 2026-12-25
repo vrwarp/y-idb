@@ -7,7 +7,7 @@
  */
 
 import * as Y from 'yjs'
-import { IndexeddbPersistence, clearDocument, readSnapshot } from '../src/y-idb.js'
+import { IndexeddbPersistence, PREFERRED_TRIM_SIZE, clearDocument, readSnapshot } from '../src/y-idb.js'
 import * as t from 'lib0/testing.js'
 import * as promise from 'lib0/promise.js'
 import { isNode } from 'lib0/environment.js'
@@ -252,5 +252,34 @@ export const testBatchWriteReleasesFinishedAddRequests = async tc => {
   t.compare(persistence._dbsize, count)
   await persistence.destroy()
   t.compare((await readPersisted(tc.testName)).length, count)
+  await clearDocument(tc.testName)
+}
+
+/**
+ * With a long `writeDebounceMs`, tab switches can write every update before
+ * the debounce fires. Those writes never armed a trim, so the store grew by
+ * one row per update without bound, and all of it is loaded on every open.
+ *
+ * @param {t.TestCase} tc
+ */
+export const testHideWritesArmTheTrim = async tc => {
+  await clearDocument(tc.testName)
+  await withPageLifecycle(async fire => {
+    const doc = new Y.Doc()
+    const persistence = new IndexeddbPersistence(tc.testName, doc, { writeDebounceMs: 600_000 })
+    await persistence.whenSynced
+    for (let i = 0; i < PREFERRED_TRIM_SIZE - 1; i++) doc.getArray('t').push([i])
+    fire('visibilitychange')
+    await Promise.all(persistence._unloadWrites)
+    t.assert(persistence._storeTimeoutId === null, 'below the threshold no trim is due')
+    doc.getArray('t').push(['last'])
+    fire('visibilitychange')
+    await Promise.all(persistence._unloadWrites)
+    t.assert(persistence._storeTimeoutId !== null, 'a hide write that fills the store must arm the trim')
+    for (let i = 0; i < 200 && persistence._dbsize >= PREFERRED_TRIM_SIZE; i++) await promise.wait(50)
+    t.assert(persistence._dbsize < PREFERRED_TRIM_SIZE, 'the trim must compact the store')
+    await persistence.destroy()
+    t.compare((await readPersisted(tc.testName)).length, PREFERRED_TRIM_SIZE)
+  })
   await clearDocument(tc.testName)
 }
