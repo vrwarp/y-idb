@@ -719,6 +719,21 @@ export const readSnapshot = (name, { transactionRunner } = {}) => {
 }
 
 /**
+ * `bytes` on a buffer of exactly its own size: itself when it already is, a
+ * copy when it is a view on part of a larger buffer. Whoever holds or clones
+ * such a view holds or clones the WHOLE buffer. (`new Uint8Array(view)` and
+ * not `slice()`, which on a Node `Buffer` is just another view.) A detached
+ * view passes through, for the consumer to reject.
+ *
+ * @param {Uint8Array} bytes
+ * @return {Uint8Array}
+ */
+const withOwnBuffer = bytes =>
+  bytes instanceof Uint8Array && bytes.byteLength !== bytes.buffer.byteLength
+    ? new Uint8Array(bytes)
+    : bytes
+
+/**
  * Write `update` as the COMPLETE content of database `name` using this
  * module's own store layout: open/create the database → clear `updates` →
  * add the single snapshot row → await the transaction commit → close.
@@ -755,7 +770,10 @@ export const writeSnapshot = (name, update, { transactionRunner } = {}) => {
     try {
       const store = tx.objectStore(updatesStoreName)
       store.clear()
-      store.add(update)
+      // Structured clone serializes a view's whole backing buffer, so a small
+      // slice of e.g. a network frame would persist all of the frame, and
+      // every later hydration would load it back.
+      store.add(withOwnBuffer(update))
       // The tiered-trim bookkeeping refers to row keys that no longer exist;
       // drop it so the next trim re-establishes a fresh base row.
       tx.objectStore(customStoreName).delete(trimStateKey)
