@@ -602,6 +602,21 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
             if (trimState.segBytes + tailBytes >= budget) {
               return consolidateInstead()
             }
+            if (tail.length === 1) {
+              // Nothing to merge: rewriting the row would only copy it. Let
+              // it become the delta row where it is. It is the store's last
+              // row, and the row count (_dbsize, set above) is unchanged.
+              return getLastKey(updatesStore).then(key => {
+                if (idbPersistence._destroyed) return
+                idbPersistence._dbref = key + 1
+                return rtop(customStore.put({
+                  baseKey: trimState.baseKey,
+                  lastSegKey: key,
+                  segBytes: trimState.segBytes + tailBytes,
+                  baseBytes: trimState.baseBytes
+                }, trimStateKey))
+              })
+            }
             /** @type {Uint8Array} */
             let merged
             try {
