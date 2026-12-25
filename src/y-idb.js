@@ -1277,6 +1277,11 @@ export class IndexeddbPersistence extends Observable {
     // flush()/destroy() stop waiting for it, and its late outcome be handled
     // a second time. The runner settling only concludes an attempt whose
     // transaction never got under way.
+    //
+    // The transactionRunner may keep the work (a queue with history, a promise
+    // that never settles), so whatever concludes the attempt also empties
+    // `batch`. Only this attempt owns that array: a failure and the page-hide
+    // write get the updates in a new one.
     let concluded = false
     let txUnderWay = false
     /** @type {() => void} */
@@ -1290,7 +1295,7 @@ export class IndexeddbPersistence extends Observable {
       if (concluded) return
       concluded = true
       this._takeQueuedFlush = null
-      this._onFlushFailed(batch, err)
+      this._onFlushFailed(batch.splice(0), err)
       onConcluded()
     }
     // pagehide cannot wait for the runner: until the transaction is under
@@ -1302,7 +1307,7 @@ export class IndexeddbPersistence extends Observable {
       this._writing = false
       this._flushPromise = null
       onConcluded()
-      return batch
+      return batch.splice(0)
     }
     transactWrite(this, () => new Promise(resolve => {
       // The runner settled without running this work and runs it only now
@@ -1329,6 +1334,7 @@ export class IndexeddbPersistence extends Observable {
         concluded = true
         this._retryCount = 0
         this._dbsize += batch.length
+        batch.length = 0
         advanceCursorPastOwnRows(this, requests)
         this._writing = false
         this._flushPromise = null
