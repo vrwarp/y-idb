@@ -359,8 +359,48 @@ const applyStoredUpdates = (idbPersistence, rows) => {
 }
 
 /**
+ * The part of the doc's state that `rows`, read from the updates store and
+ * not applied yet, do not hold: null when they hold all of it. Attaching to
+ * a doc loaded from elsewhere (e.g. a server) must not append another copy
+ * of the whole document on every page load.
+ *
+ * The state vector of the rows counts only structs stored without a gap, so
+ * everything else is encoded. An update carries all deletes of the doc, so
+ * one without structs is only written if it has deletes the rows lack.
+ *
+ * @param {Y.Doc} doc
+ * @param {Array<Uint8Array>} rows
+ * @return {Uint8Array|null}
+ */
+const encodeUnstoredState = (doc, rows) => {
+  if (rows.length > 0 && doc.store.clients.size > 0) {
+    try {
+      const stored = Y.mergeUpdates(rows)
+      const diff = Y.encodeStateAsUpdate(doc, Y.encodeStateVectorFromUpdate(stored))
+      const { structs, ds } = Y.decodeUpdate(diff)
+      if (structs.length > 0) return diff
+      if (ds.clients.size === 0) return null
+      const storedDs = Y.decodeUpdate(stored).ds
+      const covered = Array.from(ds.clients).every(([client, deletes]) => {
+        const ranges = storedDs.clients.get(client) || []
+        let i = 0
+        return deletes.every(({ clock, len }) => {
+          while (i < ranges.length && ranges[i].clock + ranges[i].len < clock + len) i++
+          return i < ranges.length && ranges[i].clock <= clock
+        })
+      })
+      return covered ? null : diff
+    } catch (_) {
+      // An undecodable row: the whole state does not depend on any row.
+    }
+  }
+  const state = Y.encodeStateAsUpdate(doc)
+  return state.length > EMPTY_UPDATE_BYTES ? state : null
+}
+
+/**
  * @param {IndexeddbPersistence} idbPersistence
- * @param {function(IDBObjectStore):any} [beforeApplyUpdatesCallback]
+ * @param {function(IDBObjectStore, Array<Uint8Array>):any} [beforeApplyUpdatesCallback]
  * @param {function(IDBObjectStore):void} [afterApplyUpdatesCallback]
  * @return {Promise<any>}
  */
@@ -382,7 +422,7 @@ const _fetchUpdates = (idbPersistence, beforeApplyUpdatesCallback, afterApplyUpd
     return rtop(updatesStore.getAll(idb.createIDBKeyRangeLowerBound(idbPersistence._dbref, false)))
   }).then(updates => {
     if (idbPersistence._destroyed) return
-    if (beforeApplyUpdatesCallback) beforeApplyUpdatesCallback(updatesStore)
+    if (beforeApplyUpdatesCallback) beforeApplyUpdatesCallback(updatesStore, updates)
     applyStoredUpdates(idbPersistence, updates)
     if (afterApplyUpdatesCallback) afterApplyUpdatesCallback(updatesStore)
   })
@@ -405,7 +445,7 @@ const _fetchUpdates = (idbPersistence, beforeApplyUpdatesCallback, afterApplyUpd
 
 /**
  * @param {IndexeddbPersistence} idbPersistence
- * @param {function(IDBObjectStore):any} [beforeApplyUpdatesCallback]
+ * @param {function(IDBObjectStore, Array<Uint8Array>):any} [beforeApplyUpdatesCallback]
  * @param {function(IDBObjectStore):void} [afterApplyUpdatesCallback]
  * @return {Promise<any>}
  */
@@ -941,10 +981,11 @@ export class IndexeddbPersistence extends Observable {
       let deferredError = null
       /**
        * @param {IDBObjectStore} updatesStore
+       * @param {Array<Uint8Array>} rows
        */
-      const beforeApplyUpdatesCallback = (updatesStore) => {
-        const initUpdate = Y.encodeStateAsUpdate(doc)
-        if (initUpdate.length > EMPTY_UPDATE_BYTES) {
+      const beforeApplyUpdatesCallback = (updatesStore, rows) => {
+        const initUpdate = encodeUnstoredState(doc, rows)
+        if (initUpdate !== null) {
           // Use the raw request instead of the lib0 promise wrapper: the
           // promise would be discarded, so a transaction failure would
           // surface as an unhandled rejection instead of the tx error event.
