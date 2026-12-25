@@ -33,6 +33,7 @@
 import * as Y from 'yjs'
 import { IndexeddbPersistence, clearDocument, storeState, readSnapshot, PREFERRED_TRIM_SIZE } from '../src/y-idb.js'
 import * as t from 'lib0/testing.js'
+import { failTransaction } from './fail-transaction.js'
 
 /**
  * @param {Uint8Array} update
@@ -215,7 +216,7 @@ const abortNextWriteAtFirstAdd = dbName => {
       req.addEventListener('success', () => {
         if (state.aborted) return
         try {
-          tx.abort()
+          failTransaction(tx)
           state.aborted = true
         } catch (e) {
           // Already committing/finished: the injection missed.

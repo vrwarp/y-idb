@@ -8,6 +8,7 @@
 import * as Y from 'yjs'
 import { IndexeddbPersistence, clearDocument, readSnapshot } from '../src/y-idb.js'
 import * as t from 'lib0/testing.js'
+import { failTransaction } from './fail-transaction.js'
 
 /**
  * Swaps in listener-capturing lifecycle globals for the duration of `fn`, so
@@ -123,7 +124,7 @@ const checkHideDuringFailingWrite = async (name, byHiding) => {
         const tx = realTransaction(stores, mode, options)
         if (++transactions === 1) {
           queueMicrotask(() => {
-            tx.abort()
+            failTransaction(tx)
             resolve()
           })
         }

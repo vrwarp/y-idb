@@ -24,6 +24,7 @@ import * as Y from 'yjs'
 import * as idb from 'lib0/indexeddb'
 import { IndexeddbPersistence, clearDocument, fetchUpdates, storeState, readSnapshot } from '../src/y-idb.js'
 import * as t from 'lib0/testing.js'
+import { failTransaction } from './fail-transaction.js'
 
 const requestMethods = /** @type {const} */ ([
   'add', 'put', 'delete', 'clear', 'get', 'getKey', 'getAll', 'getAllKeys', 'count', 'openCursor', 'openKeyCursor'
@@ -124,7 +125,7 @@ const injectAbortWithOtherTabWrite = (name, otherTab, otherUpdate, onCommitPoint
   const abort = () => {
     if (state.aborted || target === null) return
     try {
-      target.abort()
+      failTransaction(target)
       state.aborted = true
     } catch (e) {
       // Already committing/finished: the injection missed.

@@ -288,8 +288,24 @@ const mergeBatch = batch => {
 }
 
 /**
+ * Commit `tx` now that all its requests are queued. Otherwise the browser
+ * commits it only after delivering their results to this page, and a page
+ * that is going away (reload, navigation) never takes them: the transaction
+ * is discarded, however early its requests were made.
+ *
+ * Call it in the task that created `tx`: by a later 'pagehide' event the
+ * transaction is no longer active and commit() throws.
+ *
+ * @param {IDBTransaction} tx
+ */
+const commitNow = tx => {
+  // Missing before Safari 15: the transaction then commits by itself.
+  if (typeof tx.commit === 'function') tx.commit()
+}
+
+/**
  * Add a batch of buffered updates to the updates store, in order, in the
- * readwrite transaction `newTransaction` opens.
+ * readwrite transaction `newTransaction` opens, and commit it.
  *
  * add() throws synchronously when an update cannot be cloned, e.g. because
  * another 'update' listener transferred its buffer (`postMessage(update,
@@ -316,21 +332,24 @@ const mergeBatch = batch => {
 const addBatch = (idbPersistence, newTransaction, batch) => {
   const tx = newTransaction()
   const store = tx.objectStore(updatesStoreName)
+  /**
+   * @type {Array<IDBRequest<IDBValidKey>>}
+   */
+  const requests = []
   try {
-    /**
-     * @type {Array<IDBRequest<IDBValidKey>>}
-     */
-    const requests = []
     batch.forEach(update => {
       requests[Math.min(requests.length, 1)] = store.add(update)
     })
-    return { tx, requests, addError: null }
   } catch (addError) {
     tx.abort()
     batch.splice(0, batch.length, Y.encodeStateAsUpdate(idbPersistence.doc))
     const stateTx = newTransaction()
-    return { tx: stateTx, requests: [stateTx.objectStore(updatesStoreName).add(batch[0])], addError }
+    const stateRequests = [stateTx.objectStore(updatesStoreName).add(batch[0])]
+    commitNow(stateTx)
+    return { tx: stateTx, requests: stateRequests, addError }
   }
+  commitNow(tx)
+  return { tx, requests, addError: null }
 }
 
 /**
@@ -1402,15 +1421,15 @@ export class IndexeddbPersistence extends Observable {
        * @type {(() => Promise<void>)|null}
        */
       let queuedWrite = null
-      this._visibilityListener = () => {
-        if (document.visibilityState === 'hidden' && queuedWrite === null) {
+      const queueWrite = () => {
+        if (queuedWrite === null) {
           // Nothing buffered and no write that is still waiting for the runner
           // or could fail and hand its batch back: don't queue a job (closures
           // and promises, and a lock request with a mutex runner) that finds
           // nothing to write. An app with a provider per subdocument would
           // queue one for every idle provider on every tab switch.
           if (this._pendingUpdates.length === 0 && !this._writing && this._unloadWrites.size === 0) return
-          // Unlike pagehide, a tab switch can wait for the transactionRunner
+          // Unlike pagehide, these events can wait for the transactionRunner
           // (without one this still writes synchronously). The updates stay
           // buffered until the write starts, so a pagehide that fires while
           // the runner is busy still writes them itself. A write the runner
@@ -1433,7 +1452,21 @@ export class IndexeddbPersistence extends Observable {
           })
         }
       }
+      this._visibilityListener = () => {
+        if (document.visibilityState === 'hidden') queueWrite()
+      }
       document.addEventListener('visibilitychange', this._visibilityListener)
+      /**
+       * WebKit discards a transaction opened during pagehide, committed or
+       * not: it has yet to start when the page goes. One opened before the
+       * navigation begins is kept. The page may also stay (the user cancels,
+       * or the link is a download), so this write takes its turn in the
+       * transactionRunner. Safari on iOS does not fire beforeunload.
+       */
+      this._beforeUnloadListener = queueWrite
+      if (typeof addEventListener !== 'undefined') {
+        addEventListener('beforeunload', this._beforeUnloadListener)
+      }
     }
   }
 
@@ -1883,6 +1916,9 @@ export class IndexeddbPersistence extends Observable {
     }
     if (typeof document !== 'undefined' && this._visibilityListener) {
       document.removeEventListener('visibilitychange', this._visibilityListener)
+      if (typeof addEventListener !== 'undefined') {
+        removeEventListener('beforeunload', /** @type {() => void} */ (this._beforeUnloadListener))
+      }
     }
 
     // Wait for an in-flight flush and any page-hide writes to settle before

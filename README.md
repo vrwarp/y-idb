@@ -95,8 +95,14 @@ transactions; supply <code>options.transactionRunner</code> if all writes
 must be strictly serialized. The one exception is the write on
 <code>pagehide</code>: the page may be gone right after that event, so it
 opens its transaction immediately instead of waiting for the runner (the
-write on <code>visibilitychange</code> to hidden does go through the
-runner).
+writes on <code>beforeunload</code> and on <code>visibilitychange</code> to
+hidden do go through the runner).
+
+Edits still buffered when the page is reloaded or navigated away from are
+written by these events, and every batch is committed as soon as it is queued.
+WebKit discards a write that starts as late as <code>pagehide</code>, so there
+it depends on <code>beforeunload</code>, which Safari on iOS does not fire: on
+iOS, <code>await provider.flush()</code> before navigating.
 
 An optional <code>options.durability</code> (default <code>'default'</code>,
 which can be set to <code>'relaxed'</code>) controls the transaction

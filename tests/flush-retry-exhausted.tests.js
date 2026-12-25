@@ -24,6 +24,7 @@
 import * as Y from 'yjs'
 import { IndexeddbPersistence, clearDocument, readSnapshot, MAX_RETRY_BACKOFF_MS } from '../src/y-idb.js'
 import * as t from 'lib0/testing.js'
+import { failTransaction } from './fail-transaction.js'
 
 /** Simulated time between edits (TTS progress cadence). */
 const EDIT_MS = 3000
@@ -81,7 +82,7 @@ const withSimulation = async fn => {
       counts.attempts++
       // Fails at commit, after the flush queued its add() requests.
       queueMicrotask(() => {
-        try { tx.abort() } catch (e) { /* already finished */ }
+        try { failTransaction(tx) } catch (e) { /* already finished */ }
       })
     }
     return tx

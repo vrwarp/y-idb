@@ -17,6 +17,7 @@ import * as Y from 'yjs'
 import { IndexeddbPersistence, clearDocument, storeState, PREFERRED_TRIM_SIZE } from '../src/y-idb.js'
 import * as t from 'lib0/testing.js'
 import * as idb from 'lib0/indexeddb.js'
+import { failTransaction } from './fail-transaction.js'
 
 const requestMethods = /** @type {const} */ ([
   'add', 'put', 'delete', 'clear', 'get', 'getKey', 'getAll', 'getAllKeys', 'count', 'openCursor', 'openKeyCursor'
@@ -74,7 +75,7 @@ const abortNextWriteTransactionAtCommit = dbName => {
             if (state.aborted || target === null) return
             if (requests.every(r => r.readyState === 'done')) {
               try {
-                target.abort()
+                failTransaction(target)
                 state.aborted = true
               } catch (e) {
                 // Already committing/finished: the injection missed.
