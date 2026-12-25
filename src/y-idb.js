@@ -56,6 +56,13 @@ export const MAX_RETRY_BACKOFF_MS = 30_000
 const RETRY_BACKOFF_BASE_MS = 100
 
 /**
+ * Size from which on the backlog of failing writes is worth replacing with
+ * the doc's state (see `_collapseBacklog`). High enough that a short failure
+ * never encodes the whole doc.
+ */
+const MIN_BACKLOG_COLLAPSE_BYTES = 262_144
+
+/**
  * How many updates of a debounced batch are merged into one row. The time
  * Y.mergeUpdates takes grows with the square of their number, so a long
  * batch (e.g. a backlog after failed flushes) is merged in runs.
@@ -1034,6 +1041,11 @@ export class IndexeddbPersistence extends Observable {
      */
     this._failedFlushes = 0
     /**
+     * Bytes the backlog of failing writes must hold before the doc is encoded
+     * to replace it (see `_collapseBacklog`).
+     */
+    this._backlogCollapseBytes = MIN_BACKLOG_COLLAPSE_BYTES
+    /**
      * Pending backoff timer after a failed flush. While it is armed, flush
      * scheduling is deferred to it so the backoff cannot be bypassed.
      * @type {any}
@@ -1478,6 +1490,31 @@ export class IndexeddbPersistence extends Observable {
   }
 
   /**
+   * Replace the backlog of failing writes by the doc's state once it has
+   * outgrown it. `_mergePendingUpdates` bounds the number of updates, but a
+   * merge keeps the content that the doc has overwritten or deleted since,
+   * and every retry clones all of it again. The state covers every buffered
+   * update (`addBatch` and destroy() substitute it too).
+   *
+   * Never by a larger state: writes may be failing for lack of quota, and
+   * must not get harder to complete. The doc is not encoded again until the
+   * backlog holds twice as many bytes as the last state, so a small backlog
+   * on a large doc does not encode the doc on every retry.
+   */
+  _collapseBacklog () {
+    const bytes = this._pendingUpdates.reduce((sum, update) => sum + update.byteLength, 0)
+    if (bytes < this._backlogCollapseBytes) return
+    try {
+      const state = Y.encodeStateAsUpdate(this.doc)
+      this._backlogCollapseBytes = Math.max(MIN_BACKLOG_COLLAPSE_BYTES, 2 * state.byteLength)
+      if (state.byteLength < bytes) this._pendingUpdates = [state]
+    } catch (e) {
+      // Only an optimization: keep the backlog, and let the caller go on to
+      // arm the retry that writes it.
+    }
+  }
+
+  /**
    * Recover from a failed flush attempt: re-buffer the batch, surface the
    * error, and schedule a retry with exponential backoff, capped at
    * MAX_RETRY_BACKOFF_MS. 'retry-exhausted' is emitted once `maxRetries`
@@ -1492,6 +1529,7 @@ export class IndexeddbPersistence extends Observable {
   _onFlushFailed (batch, err) {
     this._failedFlushes++
     this._pendingUpdates = batch.concat(this._pendingUpdates)
+    this._collapseBacklog()
     this._writing = false
     this._flushPromise = null
     // Isolated: a throwing listener must not skip arming the retry below or
