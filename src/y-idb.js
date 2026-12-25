@@ -174,15 +174,17 @@ const restoreCursorOnAbort = (idbPersistence, tx) => {
  * The adds of one readwrite transaction get consecutive autoIncrement keys
  * (no other transaction on the store runs in between), so a first key equal
  * to `_dbref` proves no unseen row sits between the rows already applied
- * and the batch. Otherwise (another tab wrote first, or the key generator
- * is ahead of `_dbref`, e.g. on a fresh store whose keys start at 1)
- * `_dbref` stays put and the next trim reads the batch again.
+ * and the batch. So does a first key of 1 while `_dbref` is 0 (a store that
+ * was empty when last read): generated keys start at 1, so no row was ever
+ * committed before the batch. Otherwise (another tab wrote first, or the
+ * key generator is ahead of `_dbref`) `_dbref` stays put and the next trim
+ * reads the batch again.
  *
  * @param {IndexeddbPersistence} idbPersistence
  * @param {Array<IDBRequest<IDBValidKey>>} requests The batch's first and last add() requests (one if it has a single update)
  */
 const advanceCursorPastOwnRows = (idbPersistence, requests) => {
-  if (requests.length > 0 && requests[0].result === idbPersistence._dbref) {
+  if (requests.length > 0 && requests[0].result === Math.max(idbPersistence._dbref, 1)) {
     idbPersistence._dbref = /** @type {number} */ (requests[requests.length - 1].result) + 1
   }
 }
