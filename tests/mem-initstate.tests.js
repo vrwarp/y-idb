@@ -182,3 +182,65 @@ export const testReattachStoresTheWholeDocNextToACorruptRow = async tc => {
   Y.applyUpdate(reloaded, rows[rows.length - 1])
   t.compare(reloaded.getText('t').toString(), BIG)
 }
+
+/**
+ * An edit made before hydration read the store is part of the initial state
+ * hydration writes; one made after that is not, and must still be flushed.
+ *
+ * @param {t.TestCase} tc
+ */
+export const testEditBufferedBeforeHydrationIsStoredOnce = async tc => {
+  const name = tc.testName
+  await clearDocument(name)
+  const doc = new Y.Doc()
+  const persistence = new IndexeddbPersistence(name, doc)
+  doc.getText('t').insert(0, 'early')
+  await persistence.whenSynced
+  t.compare(persistence._pendingUpdates.length, 0, 'the committed edit is no longer buffered')
+  await persistence.flush()
+  t.compare((await storedRows(name)).length, 1, 'the edit is stored once')
+  doc.getText('t').insert(5, ' late')
+  await persistence.destroy()
+  t.compare((await storedRows(name)).length, 2)
+  await compareReload(name, doc)
+}
+
+/**
+ * The hydration transaction aborts: the edit buffered before it was not
+ * stored with the initial state and must stay buffered. An edit made while
+ * the transaction was running must survive its commit, too.
+ *
+ * @param {t.TestCase} tc
+ */
+export const testEditBufferedBeforeHydrationOutlivesItsAbort = async tc => {
+  for (const abort of [true, false]) {
+    const name = tc.testName + abort
+    await clearDocument(name)
+    const doc = new Y.Doc()
+    const realAdd = IDBObjectStore.prototype.add
+    // @ts-ignore - override the prototype to act on the initial-state write
+    IDBObjectStore.prototype.add = function (value) {
+      const request = realAdd.call(this, value)
+      if (this.transaction.db.name === name) {
+        IDBObjectStore.prototype.add = realAdd
+        request.addEventListener('success', () => {
+          doc.getText('t').insert(5, ' during')
+          if (abort) this.transaction.abort()
+        })
+      }
+      return request
+    }
+    try {
+      const persistence = new IndexeddbPersistence(name, doc)
+      persistence.on('error', () => {})
+      doc.getText('t').insert(0, 'early')
+      await persistence.whenSynced
+      await persistence.flush()
+      await persistence.destroy()
+    } finally {
+      IDBObjectStore.prototype.add = realAdd
+    }
+    t.compare(doc.getText('t').toString(), 'early during')
+    await compareReload(name, doc)
+  }
+}
