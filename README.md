@@ -85,9 +85,10 @@ full consolidation. It saves the work but frees no space. Explicit
 
 An optional <code>options.writeDebounceMs</code> (default <code>0</code>, which
 coalesces writes on a microtask) can be supplied to debounce and aggregate
-updates. Document updates are batched and written by an internal flusher that
-keeps at most 1 in-flight flush transaction to reduce WebKit database
-transaction hangs and silent write drops. Note that other operations
+updates; every 100 updates of a debounced batch are merged into one row.
+Document updates are batched and written by an internal flusher that keeps at
+most 1 in-flight flush transaction to reduce WebKit database transaction hangs
+and silent write drops. Note that other operations
 (<code>set</code>/<code>del</code>, periodic compaction, the page-hide flush,
 and the final flush during <code>destroy()</code>) open their own
 transactions; supply <code>options.transactionRunner</code> if all writes
