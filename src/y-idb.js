@@ -1007,8 +1007,12 @@ export class IndexeddbPersistence extends Observable {
     }, err => {
       // Opening the database failed (backing store error, storage disabled,
       // no IndexedDB, ...). Surface it instead of leaving an unhandled
-      // rejection. There is no connection to flush to, so updates stay
-      // buffered in memory and 'synced' never fires.
+      // rejection. There is no connection to flush to and the open is not
+      // retried, so 'synced' never fires and nothing can ever drain the
+      // buffer: stop listening and drop it, instead of holding every later
+      // update in memory for as long as the doc lives.
+      doc.off('update', this._storeUpdate)
+      this._pendingUpdates = []
       if (!this._destroyed) {
         this.emit('error', [err])
       }
