@@ -729,7 +729,13 @@ export const writeSnapshot = (name, update, { transactionRunner } = {}) => {
     try {
       const store = tx.objectStore(updatesStoreName)
       store.clear()
-      store.add(update)
+      // Structured clone stores the ENTIRE buffer behind a view (a sync message
+      // frame, a pooled Buffer), so store a tight copy of a partial view. Not
+      // slice(): Buffer overrides it to return another view. A detached buffer
+      // has length 0 on both sides and is still rejected by add().
+      store.add(ArrayBuffer.isView(update) && update.byteLength !== update.buffer.byteLength
+        ? new Uint8Array(update)
+        : update)
       // The tiered-trim bookkeeping refers to row keys that no longer exist;
       // drop it so the next trim re-establishes a fresh base row.
       tx.objectStore(customStoreName).delete(trimStateKey)
