@@ -860,7 +860,7 @@ export class IndexeddbPersistence extends Observable {
     /**
      * @type {Promise<IndexeddbPersistence>}
      */
-    this.whenSynced = promise.create(resolve => this.on('synced', () => resolve(this)))
+    this.whenSynced = promise.create(resolve => this.once('synced', () => resolve(this)))
 
     this._db.then(db => {
       this.db = db
