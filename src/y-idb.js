@@ -227,7 +227,8 @@ const restoreCursorOnAbort = (idbPersistence, tx) => {
  * `_dbref` stays put and the next trim reads the batch again.
  *
  * @param {IndexeddbPersistence} idbPersistence
- * @param {Array<IDBRequest<IDBValidKey>>} requests The batch's add() requests, in order
+ * @param {Array<IDBRequest<IDBValidKey>>} requests The batch's first and last add()
+ *   requests (one entry for a single update)
  */
 const advanceCursorPastOwnRows = (idbPersistence, requests) => {
   if (requests.length > 0 && requests[0].result === idbPersistence._dbref) {
@@ -250,6 +251,11 @@ const advanceCursorPastOwnRows = (idbPersistence, requests) => {
  * replaces `batch` in place (a failure handler re-buffers it), and the
  * caller reports `addError`.
  *
+ * `requests` holds only the first and the last add() request, all that
+ * `advanceCursorPastOwnRows` reads: the callers keep it until the commit,
+ * and holding every request would keep one finished IDBRequest per update
+ * alive, for a large backlog more than the updates themselves.
+ *
  * Throws, with nothing written, when a transaction cannot be opened.
  *
  * @param {IndexeddbPersistence} idbPersistence
@@ -261,7 +267,12 @@ const addBatch = (idbPersistence, newTransaction, batch) => {
   const tx = newTransaction()
   const store = tx.objectStore(updatesStoreName)
   try {
-    return { tx, requests: batch.map(update => store.add(update)), addError: null }
+    /** @type {Array<IDBRequest<IDBValidKey>>} */
+    const requests = []
+    for (const update of batch) {
+      requests[requests.length === 0 ? 0 : 1] = store.add(update)
+    }
+    return { tx, requests, addError: null }
   } catch (addError) {
     tx.abort()
     batch.splice(0, batch.length, Y.encodeStateAsUpdate(idbPersistence.doc))

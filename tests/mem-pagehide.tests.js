@@ -10,6 +10,7 @@ import * as Y from 'yjs'
 import { IndexeddbPersistence, clearDocument, readSnapshot } from '../src/y-idb.js'
 import * as t from 'lib0/testing.js'
 import * as promise from 'lib0/promise.js'
+import { isNode } from 'lib0/environment.js'
 
 /**
  * Swaps in listener-capturing lifecycle globals for the duration of `fn`, so
@@ -190,5 +191,66 @@ export const testQueuedFlushReleasesBatchTakenOverByPageHide = async tc => {
     await persistence.destroy()
     t.compareArrays(await readPersisted(tc.testName), ['edit'])
   })
+  await clearDocument(tc.testName)
+}
+
+/**
+ * A write kept every add() request of its batch until the commit, although
+ * only the first and the last key are read then. Finished requests in
+ * between must be collectable while the transaction is still running.
+ *
+ * @param {t.TestCase} tc
+ */
+export const testBatchWriteReleasesFinishedAddRequests = async tc => {
+  // needs a synchronous gc
+  t.skip(!isNode)
+  // @ts-ignore `import()` keeps the browser bundle free of node builtins
+  const v8 = /** @type {any} */ (await import('v8'))
+  // @ts-ignore
+  const vm = /** @type {any} */ (await import('vm'))
+  v8.setFlagsFromString('--expose_gc')
+  const gc = vm.runInNewContext('gc')
+  const WeakRef = /** @type {any} */ (globalThis).WeakRef
+  await clearDocument(tc.testName)
+  const doc = new Y.Doc()
+  const persistence = new IndexeddbPersistence(tc.testName, doc, { writeDebounceMs: 60_000 })
+  await persistence.whenSynced
+  const count = 20
+  for (let i = 0; i < count; i++) doc.getArray('t').push([i])
+
+  const db = /** @type {any} */ (persistence.db)
+  const originalTransaction = db.transaction
+  /** @type {Array<any>} */
+  const refs = []
+  let alive = -1
+  db.transaction = function (/** @type {Array<any>} */ ...args) {
+    const tx = originalTransaction.apply(this, args)
+    const originalObjectStore = tx.objectStore
+    tx.objectStore = function (/** @type {string} */ name) {
+      const store = originalObjectStore.call(this, name)
+      const originalAdd = store.add
+      store.add = function (/** @type {any} */ value) {
+        const request = originalAdd.call(this, value)
+        refs.push(new WeakRef(request))
+        if (refs.length === count) {
+          request.addEventListener('success', () => {
+            gc()
+            alive = refs.slice(1, -2).filter(ref => ref.deref() !== undefined).length
+          })
+        }
+        return request
+      }
+      return store
+    }
+    return tx
+  }
+  await persistence.flush()
+  db.transaction = originalTransaction
+  t.compare(refs.length, count, 'precondition: one add() per update')
+  t.compare(alive, 0, 'finished add() requests must not be held until the commit')
+  // The cursor still moves past the whole batch.
+  t.compare(persistence._dbsize, count)
+  await persistence.destroy()
+  t.compare((await readPersisted(tc.testName)).length, count)
   await clearDocument(tc.testName)
 }
