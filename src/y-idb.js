@@ -237,6 +237,37 @@ const advanceCursorPastOwnRows = (idbPersistence, requests) => {
 }
 
 /**
+ * Whether the rows on top of the base row hold more bytes than a trim lets
+ * them (see `_storeState`): time to trim, however few rows there are.
+ * Counting rows alone would keep up to PREFERRED_TRIM_SIZE - 1 large updates
+ * (e.g. overwrites of one big value) that every later load reads back into
+ * memory, for a document the size of one of them.
+ *
+ * @param {IndexeddbPersistence} idbPersistence
+ * @return {boolean}
+ */
+const deltaBytesExceeded = ({ _deltaBytes, _baseBytes, _trimFullCompactBytes }) =>
+  _deltaBytes > Math.max(_trimFullCompactBytes, _baseBytes)
+
+/**
+ * Restart the byte count behind `deltaBytesExceeded` from what a trim leaves
+ * in the store, once the trim commits: an aborted one keeps the count, so
+ * the next flush arms another. Both values are within the budget then, so a
+ * large document does not trim again until it has written as much again.
+ *
+ * @param {IndexeddbPersistence} idbPersistence
+ * @param {IDBTransaction} tx The trim's transaction
+ * @param {number} baseBytes
+ * @param {number} deltaBytes
+ */
+const setStoredBytesOnCommit = (idbPersistence, tx, baseBytes, deltaBytes) => {
+  tx.addEventListener('complete', () => {
+    idbPersistence._baseBytes = baseBytes
+    idbPersistence._deltaBytes = deltaBytes
+  })
+}
+
+/**
  * Add a batch of buffered updates to the updates store, in order, in the
  * readwrite transaction `newTransaction` opens.
  *
@@ -593,7 +624,7 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
     return rtop(updatesStore.getAll(idb.createIDBKeyRangeLowerBound(prevDbref, false))).then(newRows => {
       if (idbPersistence._destroyed) return
       applyStoredUpdates(idbPersistence, newRows)
-      if (!forceStore && cnt < PREFERRED_TRIM_SIZE) {
+      if (!forceStore && cnt < PREFERRED_TRIM_SIZE && !deltaBytesExceeded(idbPersistence)) {
         // Nothing to trim; just advance the cursor past what was applied.
         return getLastKey(updatesStore).then(lastKey => {
           if (idbPersistence._destroyed) return
@@ -619,6 +650,7 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
             .then(key => {
               if (idbPersistence._destroyed) return
               idbPersistence._dbref = key + 1
+              setStoredBytesOnCommit(idbPersistence, updatesStore.transaction, fullState.byteLength, 0)
               // The delete below drops every older row, corrupt ones too,
               // but only if it commits: an aborted transaction keeps them,
               // and the next trim must consolidate fully again.
@@ -677,6 +709,8 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
           return getAllKeysValues(updatesStore, idb.createIDBKeyRangeLowerBound(trimState.lastSegKey, true)).then(tail => {
             if (idbPersistence._destroyed) return
             if (tail.length === 0) {
+              // Another tab has already folded everything.
+              setStoredBytesOnCommit(idbPersistence, updatesStore.transaction, trimState.baseBytes, trimState.segBytes)
               return undefined
             }
             const budget = Math.max(idbPersistence._trimFullCompactBytes, trimState.baseBytes)
@@ -706,6 +740,7 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
               .then(key => {
                 if (idbPersistence._destroyed) return
                 idbPersistence._dbref = key + 1
+                setStoredBytesOnCommit(idbPersistence, updatesStore.transaction, trimState.baseBytes, segBytes)
                 return rtop(updatesStore.delete(idb.createIDBKeyRangeBound(tail[0].k, tail[tail.length - 1].k, false, false)))
                   .then(() => rtop(customStore.put({
                     baseKey: trimState.baseKey,
@@ -1136,6 +1171,13 @@ export class IndexeddbPersistence extends Observable {
      */
     this._trimFailures = 0
     /**
+     * Size of the base row, as of this provider's last committed trim (0
+     * until then), and bytes written on top of it since: what
+     * `deltaBytesExceeded` compares.
+     */
+    this._baseBytes = 0
+    this._deltaBytes = 0
+    /**
      * @param {Uint8Array} update
      * @param {any} origin
      */
@@ -1476,6 +1518,7 @@ export class IndexeddbPersistence extends Observable {
         concluded = true
         this._retryCount = 0
         this._dbsize += batch.length
+        this._deltaBytes += batch.reduce((bytes, update) => bytes + update.byteLength, 0)
         advanceCursorPastOwnRows(this, requests)
         this._writing = false
         this._flushPromise = null
@@ -1490,7 +1533,7 @@ export class IndexeddbPersistence extends Observable {
         // trim, re-reading and re-merging the rows written since the last
         // committed trim (re-applying those other tabs wrote) or, for a
         // full consolidation, re-encoding the whole doc.
-        if (!this._destroyed && this._dbsize >= PREFERRED_TRIM_SIZE && this._storeTimeoutId === null) {
+        if (!this._destroyed && (this._dbsize >= PREFERRED_TRIM_SIZE || deltaBytesExceeded(this)) && this._storeTimeoutId === null) {
           const backoff = Math.pow(2, Math.min(this._trimFailures, MAX_TRIM_BACKOFF_EXPONENT))
           this._storeTimeoutId = setTimeout(() => {
             this._storeTimeoutId = null
@@ -1538,7 +1581,8 @@ export class IndexeddbPersistence extends Observable {
   }
 
   /**
-   * The trim a flush arms once the store holds PREFERRED_TRIM_SIZE rows.
+   * The trim a flush arms once the store holds PREFERRED_TRIM_SIZE rows, or
+   * more bytes than its budget (see `deltaBytesExceeded`).
    * A failed attempt counts once towards `_trimFailures`, whether the
    * transaction's 'abort' reports it (the only report when a
    * transactionRunner resolves before the commit) or the rejection does (a
