@@ -50,6 +50,7 @@ import * as mem16FlushLoops from './mem-16-flush-loops.tests.js'
 import * as mem17FlushBatchRelease from './mem-17-flush-batch-release.tests.js'
 import * as mem18SnapshotView from './mem-18-snapshot-view.tests.js'
 import * as mem20InterruptedTrim from './mem-20-interrupted-trim.tests.js'
+import * as memDebounce from './mem-debounce.tests.js'
 import * as memInitstate from './mem-initstate.tests.js'
 import * as memTrimBytes from './mem-trim-bytes.tests.js'
 import * as memOpen from './mem-open.tests.js'
@@ -114,6 +115,7 @@ runTests({
   mem17FlushBatchRelease,
   mem18SnapshotView,
   mem20InterruptedTrim,
+  memDebounce,
   memInitstate,
   memTrimBytes,
   memOpen
