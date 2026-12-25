@@ -139,8 +139,8 @@ is found for the given doc name.
 The "error" event is fired when a database transaction or operation fails
 (e.g. QuotaExceededError, aborted transaction). Failed update batches are
 kept in memory and retried; while the database keeps failing, unwritten
-updates accumulate in memory until a write succeeds or the provider is
-destroyed. A stored update row that cannot be decoded (storage corruption,
+updates stay in memory (see <a href="#memory">Memory</a>). A stored
+update row that cannot be decoded (storage corruption,
 a bad <code>writeSnapshot</code> payload) is skipped and reported here; the
 remaining content still loads, "synced" still fires, and the next trim
 consolidates fully, deleting the bad row.
@@ -222,6 +222,23 @@ doc to the full persisted state. The optional <code>transactionRunner</code>
 wraps the whole open→read→close unit.
   </dd>
 </dl>
+
+## Memory
+
+* **Write buffer:** updates not yet written (before the database opens, during
+  a long `writeDebounceMs` or while writes fail) are held in memory. Past 500
+  buffered updates (`MAX_BUFFERED_UPDATES`) they are merged into one, so a
+  backlog is a few buffers instead of one per edit. The merged update still
+  grows with the content.
+* **Attaching to a loaded document:** only the content the database does not
+  hold yet is written, not another copy of the whole document.
+* **Failed open:** if the database cannot be opened, nothing can ever be
+  written. The provider emits `error`, drops its buffer and stops buffering
+  further document updates.
+* **Destroy:** once `destroy()` has completed, the provider releases its update
+  buffer and database handle, even if the app keeps a reference to it.
+* **Flush:** concurrent `flush()` calls share one drain loop, so calling it
+  often while writes fail does not pile up timers.
 
 ## License
 
