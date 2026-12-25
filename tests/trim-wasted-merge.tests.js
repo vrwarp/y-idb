@@ -4,8 +4,8 @@
  * Perf regression: a trim that ends in a full consolidation must not first
  * read and Y.mergeUpdates the tail it is about to throw away.
  *
- * The incremental path of `_storeState` reads the tail (getAllKeys + getAll
- * over (lastSegKey, inf)) and merges it before checking
+ * The incremental path of `_storeState` reads the tail (getAll over
+ * (lastSegKey, inf)) and merges it before checking
  * `segRows + 1 >= trimSegmentRows` / `segBytes >= budget`; when either
  * fires, `fullConsolidation()` re-encodes the doc and the merge result is
  * discarded, in the same synchronous task as the full encode. The row check
@@ -13,7 +13,9 @@
  * bytes as an upper bound.
  *
  * Costs are pinned with counters, never time:
- *  - tail reads: getAllKeys requests (the tail read is the trim's only one)
+ *  - tail reads: getAll requests over a range with an open lower bound (the
+ *    tail read is the trim's only one; new rows are fetched from _dbref on,
+ *    inclusive)
  *  - rows/bytes returned by getAll requests during the trim
  *  - strings Yjs decodes during the trim (TextDecoder.prototype.decode
  *    calls). The trimming provider has hydrated every row beforehand, so its
@@ -28,7 +30,7 @@ import * as idb from 'lib0/indexeddb.js'
 
 /**
  * @typedef {object} TrimWork
- * @property {number} tailReads getAllKeys requests issued
+ * @property {number} tailReads getAll requests over (lastSegKey, inf) issued
  * @property {number} rowsRead rows returned by getAll requests
  * @property {number} bytesRead bytes of those rows
  * @property {number} decodes strings decoded by Yjs (TextDecoder.decode calls)
@@ -70,7 +72,6 @@ const countDecodes = fn => {
 const countTrimWork = async fn => {
   const work = { tailReads: 0, rowsRead: 0, bytesRead: 0, decodes: 0 }
   const realGetAll = IDBObjectStore.prototype.getAll
-  const realGetAllKeys = IDBObjectStore.prototype.getAllKeys
   const realDecode = TextDecoder.prototype.decode
   /**
    * @this {IDBObjectStore}
@@ -78,6 +79,7 @@ const countTrimWork = async fn => {
    * @param {number} [count]
    */
   const patchedGetAll = function (query, count) {
+    if (query instanceof IDBKeyRange && query.lowerOpen) work.tailReads++
     const request = realGetAll.call(this, query, count)
     request.addEventListener('success', () => {
       request.result.forEach(/** @param {Uint8Array} row */ row => {
@@ -86,15 +88,6 @@ const countTrimWork = async fn => {
       })
     })
     return request
-  }
-  /**
-   * @this {IDBObjectStore}
-   * @param {IDBValidKey|IDBKeyRange|null} [query]
-   * @param {number} [count]
-   */
-  const patchedGetAllKeys = function (query, count) {
-    work.tailReads++
-    return realGetAllKeys.call(this, query, count)
   }
   /**
    * @this {TextDecoder}
@@ -106,13 +99,11 @@ const countTrimWork = async fn => {
     return realDecode.call(this, input, options)
   }
   IDBObjectStore.prototype.getAll = patchedGetAll
-  IDBObjectStore.prototype.getAllKeys = patchedGetAllKeys
   TextDecoder.prototype.decode = patchedDecode
   try {
     await fn()
   } finally {
     IDBObjectStore.prototype.getAll = realGetAll
-    IDBObjectStore.prototype.getAllKeys = realGetAllKeys
     TextDecoder.prototype.decode = realDecode
   }
   return work
@@ -227,7 +218,7 @@ export const testRowTriggeredFullTrimSkipsTailReadAndMerge = async tc => {
   await assertFullyConsolidated(tc.testName, provider, expected)
   await forcedFloor(provider)
 
-  t.assert(work.tailReads === 0, `a row-triggered full consolidation does not read the tail (got ${work.tailReads} getAllKeys request(s))`)
+  t.assert(work.tailReads === 0, `a row-triggered full consolidation does not read the tail (got ${work.tailReads} tail getAll request(s))`)
   t.assert(work.rowsRead === 0, `a row-triggered full consolidation reads no rows (got ${work.rowsRead} rows, ${work.bytesRead} bytes)`)
   t.assert(work.decodes === 0, `a row-triggered full consolidation merges nothing (got ${work.decodes} strings decoded by a merge that was thrown away)`)
   await provider.destroy()

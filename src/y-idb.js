@@ -90,15 +90,6 @@ const getLastKey = store =>
   rtop(store.openKeyCursor(null, 'prev')).then(cursor => cursor === null ? null : cursor.key)
 
 /**
- * @param {IDBObjectStore} store
- * @param {IDBKeyRange} range
- * @return {Promise<Array<{ k: any, v: any }>>}
- */
-const getAllKeysValues = (store, range) =>
-  promise.all([rtop(store.getAllKeys(range)), rtop(store.getAll(range))])
-    .then(([ks, vs]) => ks.map((/** @type {any} */ k, /** @type {number} */ i) => ({ k, v: vs[i] })))
-
-/**
  * Run `work` through `transactionRunner` when one is supplied. Callers attach
  * their failure handling to the returned promise, so a runner that throws
  * synchronously (e.g. a non-async wrapper around a disposed lock) is turned
@@ -591,39 +582,47 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
           // (leftover tail from an earlier run) or be this provider's own
           // flushed rows; they are already in the doc, but still need
           // folding, so read them here.
-          return getAllKeysValues(updatesStore, idb.createIDBKeyRangeLowerBound(trimState.lastSegKey, true)).then(tail => {
+          return rtop(updatesStore.getAll(idb.createIDBKeyRangeLowerBound(trimState.lastSegKey, true))).then((/** @type {Array<Uint8Array>} */ tail) => {
             if (idbPersistence._destroyed) return
             if (tail.length === 0) {
               return undefined
+            }
+            // Drops the raw tail first, so that it is not kept alive next to
+            // the encoded document.
+            const consolidateInstead = () => {
+              tail.length = 0
+              return fullConsolidation()
             }
             const budget = Math.max(idbPersistence._trimFullCompactBytes, trimState.baseBytes)
             // Count the tail at its stored size first: a merged row is
             // usually barely smaller (about 95% on typical tails), so this
             // settles most byte-triggered trims without merging. When it
             // does not, the exact check on the merged row below decides.
-            const tailBytes = tail.reduce((bytes, row) => bytes + row.v.byteLength, 0)
+            const tailBytes = tail.reduce((bytes, row) => bytes + row.byteLength, 0)
             if (trimState.segBytes + tailBytes >= budget) {
-              return fullConsolidation()
+              return consolidateInstead()
             }
             /** @type {Uint8Array} */
             let merged
             try {
-              merged = tail.length === 1 ? tail[0].v : Y.mergeUpdates(tail.map(row => row.v))
+              merged = tail.length === 1 ? tail[0] : Y.mergeUpdates(tail)
             } catch (e) {
               // A corrupted row cannot be merged — fall back to a full
               // consolidation, which encodes the (valid) in-memory state
               // and deletes the bad row.
-              return fullConsolidation()
+              return consolidateInstead()
             }
             const segBytes = trimState.segBytes + merged.byteLength
             if (segBytes >= budget) {
-              return fullConsolidation()
+              return consolidateInstead()
             }
             return rtop(updatesStore.add(merged))
               .then(key => {
                 if (idbPersistence._destroyed) return
                 idbPersistence._dbref = key + 1
-                return rtop(updatesStore.delete(idb.createIDBKeyRangeBound(tail[0].k, tail[tail.length - 1].k, false, false)))
+                // Exactly the tail: nothing else can be written in between
+                // while this transaction is active.
+                return rtop(updatesStore.delete(idb.createIDBKeyRangeBound(trimState.lastSegKey, key, true, true)))
                   .then(() => rtop(customStore.put({
                     baseKey: trimState.baseKey,
                     lastSegKey: key,
