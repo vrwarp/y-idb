@@ -875,7 +875,10 @@ export const readSnapshot = (name, { transactionRunner } = {}) => {
         if (rows.length === 0) {
           resolve(null)
         } else if (rows.length === 1) {
-          resolve(rows[0])
+          // The merge below allocates its result to size, but a lone row that
+          // an earlier version stored as a view still sits on the whole
+          // buffer: do not make the caller retain that.
+          resolve(withOwnBuffer(rows[0]))
         } else {
           resolve(Y.mergeUpdates(rows))
         }
@@ -890,6 +893,21 @@ export const readSnapshot = (name, { transactionRunner } = {}) => {
   }))
   return runTransaction(transactionRunner, work)
 }
+
+/**
+ * `bytes` on a buffer of exactly its own size: itself when it already is, a
+ * tight copy when it is a partial view, as whoever holds or clones that holds
+ * or clones the WHOLE buffer. Not slice(): Buffer overrides it to return
+ * another view. A detached buffer has length 0 on both sides and passes
+ * through, for add() to reject.
+ *
+ * @param {Uint8Array} bytes
+ * @return {Uint8Array}
+ */
+const withOwnBuffer = bytes =>
+  ArrayBuffer.isView(bytes) && bytes.byteLength !== bytes.buffer.byteLength
+    ? new Uint8Array(bytes)
+    : bytes
 
 /**
  * Write `update` as the COMPLETE content of database `name` using this
@@ -929,12 +947,8 @@ export const writeSnapshot = (name, update, { transactionRunner } = {}) => {
       const store = tx.objectStore(updatesStoreName)
       store.clear()
       // Structured clone stores the ENTIRE buffer behind a view (a sync message
-      // frame, a pooled Buffer), so store a tight copy of a partial view. Not
-      // slice(): Buffer overrides it to return another view. A detached buffer
-      // has length 0 on both sides and is still rejected by add().
-      store.add(ArrayBuffer.isView(update) && update.byteLength !== update.buffer.byteLength
-        ? new Uint8Array(update)
-        : update)
+      // frame, a pooled Buffer).
+      store.add(withOwnBuffer(update))
       // The tiered-trim bookkeeping refers to row keys that no longer exist;
       // drop it so the next trim re-establishes a fresh base row.
       tx.objectStore(customStoreName).delete(trimStateKey)
