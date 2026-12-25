@@ -54,6 +54,14 @@ const RETRY_BACKOFF_BASE_MS = 100
 const EMPTY_UPDATE_BYTES = 2
 
 /**
+ * Hydration writes an initial state up to this size without comparing it to
+ * the stored rows (see `initialStateRow`): merging every row costs more than
+ * the few bytes it could save, e.g. for a doc that app code seeds with a
+ * handful of defaults before each load.
+ */
+const MIN_INITIAL_STATE_DIFF_BYTES = 1024
+
+/**
  * IDB request to promise. Used instead of lib0's request wrappers, which
  * reject with `new Error(domException)` (name 'Error', the real name folded
  * into the message) or, for cursors, with the raw error Event. This rejects
@@ -385,8 +393,44 @@ const applyStoredUpdates = (idbPersistence, rows) => {
 }
 
 /**
+ * What hydration has to add to the stored `rows` so that they hold all of
+ * `doc`, or null if they already do. Attaching a provider to a doc that was
+ * persisted before (destroy and re-attach, a hot reload, ...) would otherwise
+ * store one more full copy of it each time, all of which the next load reads
+ * into memory.
+ *
+ * The state vector of the merged rows covers, per client, only the structs
+ * from clock 0 up to the first gap, so everything it leaves out of the
+ * encoded state is in the rows. An encoded state always carries the whole
+ * delete set (and whatever Yjs has parked as pending), so "nothing is
+ * missing" is not an empty update but the same bytes as the rows' own
+ * remainder. A mere difference in encoding only costs a redundant row.
+ *
+ * Rows that cannot be decoded prove nothing: the full state is written.
+ *
+ * @param {Y.Doc} doc
+ * @param {Array<Uint8Array>} rows
+ * @return {Uint8Array|null}
+ */
+const initialStateRow = (doc, rows) => {
+  const state = Y.encodeStateAsUpdate(doc)
+  if (state.length <= EMPTY_UPDATE_BYTES) return null
+  if (rows.length === 0 || state.length <= MIN_INITIAL_STATE_DIFF_BYTES) return state
+  try {
+    const stored = Y.mergeUpdates(rows)
+    const storedVector = Y.encodeStateVectorFromUpdate(stored)
+    const storedRest = Y.diffUpdate(stored, storedVector)
+    const missing = Y.encodeStateAsUpdate(doc, storedVector)
+    const covered = missing.length === storedRest.length && missing.every((byte, i) => byte === storedRest[i])
+    return covered ? null : missing
+  } catch (_err) {
+    return state
+  }
+}
+
+/**
  * @param {IndexeddbPersistence} idbPersistence
- * @param {function(IDBObjectStore):any} [beforeApplyUpdatesCallback]
+ * @param {function(IDBObjectStore, Array<Uint8Array>):any} [beforeApplyUpdatesCallback]
  * @param {function(IDBObjectStore):void} [afterApplyUpdatesCallback]
  * @return {Promise<any>}
  */
@@ -408,7 +452,7 @@ const _fetchUpdates = (idbPersistence, beforeApplyUpdatesCallback, afterApplyUpd
     return rtop(updatesStore.getAll(idb.createIDBKeyRangeLowerBound(idbPersistence._dbref, false)))
   }).then(updates => {
     if (idbPersistence._destroyed) return
-    if (beforeApplyUpdatesCallback) beforeApplyUpdatesCallback(updatesStore)
+    if (beforeApplyUpdatesCallback) beforeApplyUpdatesCallback(updatesStore, updates)
     applyStoredUpdates(idbPersistence, updates)
     if (afterApplyUpdatesCallback) afterApplyUpdatesCallback(updatesStore)
   })
@@ -431,7 +475,7 @@ const _fetchUpdates = (idbPersistence, beforeApplyUpdatesCallback, afterApplyUpd
 
 /**
  * @param {IndexeddbPersistence} idbPersistence
- * @param {function(IDBObjectStore):any} [beforeApplyUpdatesCallback]
+ * @param {function(IDBObjectStore, Array<Uint8Array>):any} [beforeApplyUpdatesCallback]
  * @param {function(IDBObjectStore):void} [afterApplyUpdatesCallback]
  * @return {Promise<any>}
  */
@@ -951,10 +995,11 @@ export class IndexeddbPersistence extends Observable {
       let deferredError = null
       /**
        * @param {IDBObjectStore} updatesStore
+       * @param {Array<Uint8Array>} rows
        */
-      const beforeApplyUpdatesCallback = (updatesStore) => {
-        const initUpdate = Y.encodeStateAsUpdate(doc)
-        if (initUpdate.length > EMPTY_UPDATE_BYTES) {
+      const beforeApplyUpdatesCallback = (updatesStore, rows) => {
+        const initUpdate = initialStateRow(doc, rows)
+        if (initUpdate !== null) {
           // Use the raw request instead of the lib0 promise wrapper: the
           // promise would be discarded, so a transaction failure would
           // surface as an unhandled rejection instead of the tx error event.
