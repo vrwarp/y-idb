@@ -513,6 +513,9 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
          */
         const fullConsolidation = () => {
           const fullState = Y.encodeStateAsUpdate(idbPersistence.doc)
+          // The callbacks below only need the size: capturing `fullState`
+          // would keep the O(document) buffer alive through delete and put.
+          const baseBytes = fullState.byteLength
           return rtop(updatesStore.add(fullState))
             .then(key => {
               if (idbPersistence._destroyed) return
@@ -528,7 +531,7 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
                   baseKey: key,
                   lastSegKey: key,
                   segBytes: 0,
-                  baseBytes: fullState.byteLength
+                  baseBytes
                 }, trimStateKey)))
             })
             .then(() => {
