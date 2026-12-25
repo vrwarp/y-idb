@@ -322,8 +322,14 @@ const updateListeners = doc => doc._observers instanceof Map ? doc._observers.ge
  * 'beforeTransaction' re-attaches it first: writes made in reaction to the
  * load are still persisted.
  *
+ * `rows` is consumed: each slot is cleared as its row is applied. The array
+ * is a getAll() result, which the finished request and the caller's promise
+ * chain still reference, so the raw rows (up to about twice the document)
+ * would otherwise stay in memory next to the doc built from them until the
+ * whole load is over.
+ *
  * @param {IndexeddbPersistence} idbPersistence
- * @param {Array<Uint8Array>} rows
+ * @param {Array<Uint8Array|undefined>} rows
  */
 const applyStoredUpdates = (idbPersistence, rows) => {
   const doc = idbPersistence.doc
@@ -358,9 +364,10 @@ const applyStoredUpdates = (idbPersistence, rows) => {
     Y.transact(doc, () => {
       // Registered in here so it fires for the next transaction, not this one.
       if (detached) doc.on('beforeTransaction', reattach)
-      rows.forEach(val => {
+      rows.forEach((val, i) => {
+        rows[i] = undefined
         try {
-          Y.applyUpdate(doc, val)
+          Y.applyUpdate(doc, /** @type {Uint8Array} */ (val))
         } catch (err) {
           errors.push(err)
         }
