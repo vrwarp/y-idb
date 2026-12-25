@@ -689,7 +689,7 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
             /** @type {Uint8Array} */
             let merged
             try {
-              merged = tail.length === 1 ? tail[0] : Y.mergeUpdates(tail)
+              merged = Y.mergeUpdates(tail)
             } catch (e) {
               // A corrupted row cannot be merged — fall back to a full
               // consolidation, which encodes the (valid) in-memory state
@@ -1137,7 +1137,12 @@ export class IndexeddbPersistence extends Observable {
     this._storeUpdate = (update, origin) => {
       if (origin !== this) {
         this._pendingUpdates.push(update)
-        if (this._pendingUpdates.length > MAX_BUFFERED_UPDATES) this._mergePendingUpdates()
+        // Only while nothing drains the buffer: a burst of edits on a healthy
+        // provider is written by the flush queued for the end of this task.
+        if (this._pendingUpdates.length > MAX_BUFFERED_UPDATES &&
+          (!this.db || this._writing || this._retryTimeoutId !== null || this.writeDebounceMs > 0)) {
+          this._mergePendingUpdates()
+        }
         this._scheduleFlush()
       }
     }

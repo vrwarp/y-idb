@@ -29,7 +29,12 @@ export const testLoadReleasesAppliedRows = async tc => {
   /** @type {Array<{ request: IDBRequest, loaded: number }>} */
   const reads = []
   const realGetAll = IDBObjectStore.prototype.getAll
-  IDBObjectStore.prototype.getAll = function (query, count) {
+  /**
+   * @this {IDBObjectStore}
+   * @param {any} [query]
+   * @param {number} [count]
+   */
+  const patchedGetAll = function (query, count) {
     const request = realGetAll.call(this, query, count)
     if (this.name === 'updates') {
       const read = { request, loaded: 0 }
@@ -39,6 +44,7 @@ export const testLoadReleasesAppliedRows = async tc => {
     }
     return request
   }
+  IDBObjectStore.prototype.getAll = patchedGetAll
   const doc = new Y.Doc()
   const provider = new IndexeddbPersistence(name, doc)
   try {

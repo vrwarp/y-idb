@@ -50,7 +50,7 @@ export const testSingleRowTailIsNotRewritten = async tc => {
     lastSegKey = /** @type {number} */ (await idb.rtop(updates.add(base)))
   }
   const tailKey = /** @type {number} */ (await idb.rtop(updates.add(big)))
-  await idb.put(custom, { baseKey, lastSegKey, segBytes: 7, baseBytes: base.byteLength }, trimStateKey)
+  await idb.put(custom, /** @type {any} */ ({ baseKey, lastSegKey, segBytes: 7, baseBytes: base.byteLength }), trimStateKey)
 
   const before = await readLayout(provider)
   await storeState(provider, false)

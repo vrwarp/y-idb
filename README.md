@@ -227,9 +227,11 @@ wraps the whole open→read→close unit.
 
 * **Write buffer:** updates not yet written (before the database opens, during
   a long `writeDebounceMs` or while writes fail) are held in memory. Past 500
-  buffered updates (`MAX_BUFFERED_UPDATES`) they are merged into one, so the
-  buffer never holds more than 500 entries. The merged update still grows with
-  the content.
+  buffered updates (`MAX_BUFFERED_UPDATES`) they are merged into one, so a
+  backlog is a few buffers instead of one per edit. The merged update still
+  grows with the content.
+* **Attaching to a loaded document:** only the content the database does not
+  hold yet is written, not another copy of the whole document.
 * **Failed open:** if the database cannot be opened, nothing can ever be
   written. The provider emits `error`, drops its buffer and stops buffering
   further document updates.
