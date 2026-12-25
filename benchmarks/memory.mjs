@@ -64,7 +64,12 @@ const tick = () => new Promise(resolve => setImmediate(resolve))
 
 /** Live bytes right now; callable from inside a Yjs event. */
 const liveBytesSync = () => {
-  if (HAS_GC) globalThis.gc()
+  if (HAS_GC) {
+    // Twice: ArrayBuffers freed by one collection are only accounted for at
+    // the next.
+    globalThis.gc()
+    globalThis.gc()
+  }
   const { heapUsed, arrayBuffers } = process.memoryUsage()
   return heapUsed + arrayBuffers
 }
