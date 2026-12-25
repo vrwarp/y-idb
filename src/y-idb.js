@@ -1404,12 +1404,12 @@ export class IndexeddbPersistence extends Observable {
       let queuedWrite = null
       this._visibilityListener = () => {
         if (document.visibilityState === 'hidden' && queuedWrite === null) {
-          // Nothing buffered and no flush that is still waiting for the runner
-          // or could hand its batch back: don't queue a job (closures and
-          // promises, and a lock request with a mutex runner) that finds
+          // Nothing buffered and no write that is still waiting for the runner
+          // or could fail and hand its batch back: don't queue a job (closures
+          // and promises, and a lock request with a mutex runner) that finds
           // nothing to write. An app with a provider per subdocument would
           // queue one for every idle provider on every tab switch.
-          if (this._pendingUpdates.length === 0 && !this._writing) return
+          if (this._pendingUpdates.length === 0 && !this._writing && this._unloadWrites.size === 0) return
           // Unlike pagehide, a tab switch can wait for the transactionRunner
           // (without one this still writes synchronously). The updates stay
           // buffered until the write starts, so a pagehide that fires while

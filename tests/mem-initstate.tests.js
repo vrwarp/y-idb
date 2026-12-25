@@ -149,13 +149,14 @@ export const testEditBufferedBeforeHydrationIsStoredOnce = async tc => {
 /**
  * The hydration transaction aborts: the edit buffered before it was not
  * stored with the initial state and must stay buffered. An edit made while
- * the transaction was running must survive its commit, too.
+ * the transaction was running must survive its commit, too, also when a
+ * debounce keeps it in the buffer until then.
  *
  * @param {t.TestCase} tc
  */
 export const testEditBufferedBeforeHydrationOutlivesItsAbort = async tc => {
-  for (const abort of [true, false]) {
-    const name = tc.testName + abort
+  for (const { abort, writeDebounceMs } of [true, false].flatMap(abort => [0, 60_000].map(writeDebounceMs => ({ abort, writeDebounceMs })))) {
+    const name = tc.testName + abort + writeDebounceMs
     await clearDocument(name)
     const doc = new Y.Doc()
     const realAdd = IDBObjectStore.prototype.add
@@ -172,7 +173,7 @@ export const testEditBufferedBeforeHydrationOutlivesItsAbort = async tc => {
       return request
     }
     try {
-      const persistence = new IndexeddbPersistence(name, doc)
+      const persistence = new IndexeddbPersistence(name, doc, { writeDebounceMs })
       persistence.on('error', () => {})
       doc.getText('t').insert(0, 'early')
       await persistence.whenSynced

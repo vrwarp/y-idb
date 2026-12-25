@@ -88,15 +88,16 @@ export const testHidingIdleProvidersQueuesNoRunnerJobs = async tc => {
 }
 
 /**
- * A flush whose transaction is under way leaves the buffer empty, but may
+ * A write whose transaction is under way leaves the buffer empty, but may
  * still fail and hand its batch back. A page hidden meanwhile must keep
- * queuing its write: the runner starts it after the failed flush, ahead of
- * the backoff retry.
+ * queuing its write: the runner starts it after the failed one, ahead of the
+ * backoff retry or the debounce.
  *
- * @param {t.TestCase} tc
+ * @param {string} name
+ * @param {boolean} byHiding Whether hiding the page starts the failing write
  */
-export const testHideDuringFailingFlushStillWritesItsBatch = async tc => {
-  await clearDocument(tc.testName)
+const checkHideDuringFailingWrite = async (name, byHiding) => {
+  await clearDocument(name)
   let tail = Promise.resolve()
   /**
    * @template T
@@ -110,14 +111,14 @@ export const testHideDuringFailingFlushStillWritesItsBatch = async tc => {
   }
   await withPageLifecycle(async hidePage => {
     const doc = new Y.Doc()
-    const provider = new IndexeddbPersistence(tc.testName, doc, { transactionRunner })
+    const provider = new IndexeddbPersistence(name, doc, { transactionRunner, writeDebounceMs: byHiding ? 60_000 : 0 })
     await provider.whenSynced
     provider.on('error', () => {})
     const db = /** @type {IDBDatabase} */ (provider.db)
     const realTransaction = db.transaction.bind(db)
     let transactions = 0
     /** @type {Promise<void>} */
-    const flushStarted = new Promise(resolve => {
+    const writeAborted = new Promise(resolve => {
       db.transaction = (/** @type {any} */ stores, /** @type {any} */ mode, /** @type {any} */ options) => {
         const tx = realTransaction(stores, mode, options)
         if (++transactions === 1) {
@@ -130,16 +131,30 @@ export const testHideDuringFailingFlushStillWritesItsBatch = async tc => {
       }
     })
     doc.getText('t').insert(0, 'edit')
-    await flushStarted
-    t.assert(provider._pendingUpdates.length === 0 && provider._writing, 'the failing flush holds the batch')
+    if (byHiding) hidePage()
+    await writeAborted
+    t.assert(provider._pendingUpdates.length === 0, 'the failing write holds the batch')
+    t.assert(byHiding ? provider._unloadWrites.size === 1 : provider._writing)
     hidePage()
     await tail
-    t.compare(transactions, 2, 'the hide write ran after the failed flush')
+    t.compare(transactions, 2, 'the hide write ran after the failed one')
     t.compare(provider._pendingUpdates.length, 0, 'the batch was written again')
     db.transaction = realTransaction
     await provider.destroy()
     const fresh = new Y.Doc()
-    Y.applyUpdate(fresh, /** @type {Uint8Array} */ (await readSnapshot(tc.testName)))
+    Y.applyUpdate(fresh, /** @type {Uint8Array} */ (await readSnapshot(name)))
     t.compareStrings(fresh.getText('t').toString(), 'edit')
   })
 }
+
+/**
+ * @param {t.TestCase} tc
+ */
+export const testHideDuringFailingFlushStillWritesItsBatch = tc =>
+  checkHideDuringFailingWrite(tc.testName, false)
+
+/**
+ * @param {t.TestCase} tc
+ */
+export const testHideDuringFailingHideWriteStillWritesItsBatch = tc =>
+  checkHideDuringFailingWrite(tc.testName, true)
