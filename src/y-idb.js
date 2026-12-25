@@ -1577,6 +1577,12 @@ export class IndexeddbPersistence extends Observable {
       })
       .then(() => this._db.then(db => { db.close() }, () => {}))
       .then(() => {
+        // An app may keep the destroyed provider around: don't let it retain
+        // update bytes (e.g. what could not be written because opening the
+        // database failed) or the closed connection.
+        this._pendingUpdates = []
+        this._takeQueuedFlush = null
+        this.db = null
         super.destroy()
       })
     return this._destroyPromise
