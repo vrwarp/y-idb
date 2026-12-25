@@ -45,23 +45,29 @@ export const testDestroyReleasesConnectionAndBuffers = async tc => {
  * @param {t.TestCase} tc
  */
 export const testDestroyReleasesBuffersAfterOpenFailure = async tc => {
-  await clearDocument(tc.testName)
-  // a database at a higher version than the provider asks for: open() fails
-  await new Promise((resolve, reject) => {
-    const request = indexedDB.open(tc.testName, 1000)
-    request.onsuccess = () => {
-      request.result.close()
-      resolve(undefined)
-    }
-    request.onerror = () => reject(request.error)
-  })
+  const factory = /** @type {any} */ (indexedDB)
+  const hadOwnOpen = Object.prototype.hasOwnProperty.call(factory, 'open')
+  const realOpen = factory.open
+  /** @type {any} */
+  const failingRequest = {}
+  factory.open = () => failingRequest
   const doc = new Y.Doc()
-  const persistence = new IndexeddbPersistence(tc.testName, doc)
+  let persistence
+  try {
+    persistence = new IndexeddbPersistence(tc.testName, doc)
+  } finally {
+    if (hadOwnOpen) {
+      factory.open = realOpen
+    } else {
+      delete factory.open
+    }
+  }
   persistence.on('error', () => {})
+  failingRequest.error = new DOMException('open failed', 'UnknownError')
+  failingRequest.onerror({ target: failingRequest })
   doc.getArray('t').insert(0, ['never-persistable'])
-  await persistence.destroy().catch(() => {})
+  await persistence.destroy()
 
   t.compare(persistence._pendingUpdates.length, 0, 'destroyed provider still holds update bytes')
   t.compare(doc.getArray('t').toArray(), ['never-persistable'])
-  await clearDocument(tc.testName)
 }
