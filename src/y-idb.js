@@ -565,7 +565,8 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
           const baseBytes = fullState.byteLength
           return rtop(updatesStore.add(fullState))
             .then(key => {
-              if (idbPersistence._destroyed) return
+              // Finish even if destroyed meanwhile: the added row commits
+              // anyway, beside every row it replaces.
               idbPersistence._dbref = key + 1
               // The delete below drops every older row, corrupt ones too,
               // but only if it commits: an aborted transaction keeps them,
@@ -673,7 +674,7 @@ const _storeState = (idbPersistence, forceStore, onTransaction) => {
             }
             return rtop(updatesStore.add(merged))
               .then(key => {
-                if (idbPersistence._destroyed) return
+                // Finish even if destroyed meanwhile (see fullConsolidation).
                 idbPersistence._dbref = key + 1
                 // Exactly the tail: nothing else can be written in between
                 // while this transaction is active.
