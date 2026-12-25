@@ -23,10 +23,10 @@ const countClientWalks = doc => {
   const counter = { count: 0 }
   const clients = doc.store.clients
   const forEach = clients.forEach
-  clients.forEach = /** @type {any} */ (function (/** @type {any} */ f, /** @type {any} */ thisArg) {
+  clients.forEach = /** @type {any} */ function (/** @type {any} */ f, /** @type {any} */ thisArg) {
     counter.count++
     return forEach.call(clients, f, thisArg)
-  })
+  }
   return counter
 }
 

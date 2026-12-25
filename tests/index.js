@@ -31,6 +31,17 @@ import * as visibilityDestroy from './visibility-destroy.tests.js'
 import * as yjsPeerFloor from './yjs-peer-floor.tests.js'
 import * as detachedUpdate from './detached-update.tests.js'
 import * as debounceRetryBackoff from './debounce-retry-backoff.tests.js'
+import * as memOpen from './mem-open.tests.js'
+import * as memSnapshot from './mem-snapshot.tests.js'
+import * as memHydrate from './mem-hydrate.tests.js'
+import * as memInitstate from './mem-initstate.tests.js'
+import * as memTrim from './mem-trim.tests.js'
+import * as memFlush from './mem-flush.tests.js'
+import * as memBacklog from './mem-backlog.tests.js'
+import * as memPagehide from './mem-pagehide.tests.js'
+import * as memFootprint from './mem-footprint.tests.js'
+import * as memLifecycle from './mem-lifecycle.tests.js'
+import * as memProfile from './mem-profile.tests.js'
 
 import { runTests } from 'lib0/testing.js'
 import { isBrowser, isNode } from 'lib0/environment.js'
@@ -72,7 +83,18 @@ runTests({
   visibilityDestroy,
   yjsPeerFloor,
   detachedUpdate,
-  debounceRetryBackoff
+  debounceRetryBackoff,
+  memOpen,
+  memSnapshot,
+  memHydrate,
+  memInitstate,
+  memTrim,
+  memFlush,
+  memBacklog,
+  memPagehide,
+  memFootprint,
+  memLifecycle,
+  memProfile
 }).then(success => {
   /* istanbul ignore next */
   if (isNode) {

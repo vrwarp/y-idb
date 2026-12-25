@@ -99,17 +99,18 @@ export const testRepeatedHidesQueueOneWriteInBusyRunner = async tc => {
     await persistence.whenSynced
     for (const edit of ['first', 'second']) {
       lock.busy = true
+      doc.getArray('t').push([edit])
       for (let i = 0; i < 20; i++) fire('visibilitychange')
       t.compare(lock.queue.length, 1, 'one hide write must wait for the runner, not one per hide')
       // Buffered after the write was queued: it must still be written by it.
-      doc.getArray('t').push([edit])
+      doc.getArray('t').push([edit + ' late'])
       fire('visibilitychange')
       t.compare(lock.queue.length, 1)
       lock.drain()
       await Promise.all(persistence._unloadWrites)
       await promise.wait(0)
     }
-    t.compareArrays(await readPersisted(tc.testName), ['first', 'second'])
+    t.compareArrays(await readPersisted(tc.testName), ['first', 'first late', 'second', 'second late'])
     await persistence.destroy()
   })
   await clearDocument(tc.testName)
@@ -213,7 +214,8 @@ export const testBatchWriteReleasesFinishedAddRequests = async tc => {
   const WeakRef = /** @type {any} */ (globalThis).WeakRef
   await clearDocument(tc.testName)
   const doc = new Y.Doc()
-  const persistence = new IndexeddbPersistence(tc.testName, doc, { writeDebounceMs: 60_000 })
+  // No debounce: a debounced batch is merged into one row before it is added.
+  const persistence = new IndexeddbPersistence(tc.testName, doc)
   await persistence.whenSynced
   const count = 20
   for (let i = 0; i < count; i++) doc.getArray('t').push([i])

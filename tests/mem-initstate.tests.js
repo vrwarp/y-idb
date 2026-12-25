@@ -244,3 +244,39 @@ export const testEditBufferedBeforeHydrationOutlivesItsAbort = async tc => {
     await compareReload(name, doc)
   }
 }
+
+/**
+ * The same when the transaction fails at commit, e.g. for lack of quota. No
+ * request fails then, so nothing has flushed the buffer by the time the
+ * abort is handled: dropping the edit there would lose it.
+ *
+ * @param {t.TestCase} tc
+ */
+export const testEditBufferedBeforeHydrationOutlivesAnAbortAtCommit = async tc => {
+  await clearDocument(tc.testName)
+  const doc = new Y.Doc()
+  const realCount = IDBObjectStore.prototype.count
+  let aborted = false
+  // @ts-ignore - count() is the last request of the hydration transaction
+  IDBObjectStore.prototype.count = function (...args) {
+    // @ts-ignore
+    const request = realCount.apply(this, args)
+    if (!aborted && this.transaction.db.name === tc.testName) {
+      aborted = true
+      request.addEventListener('success', () => this.transaction.abort())
+    }
+    return request
+  }
+  try {
+    const persistence = new IndexeddbPersistence(tc.testName, doc)
+    persistence.on('error', () => {})
+    doc.getText('t').insert(0, 'early')
+    await persistence.whenSynced
+    await persistence.flush()
+    await persistence.destroy()
+  } finally {
+    IDBObjectStore.prototype.count = realCount
+  }
+  t.assert(aborted, 'precondition: the hydration transaction was aborted')
+  await compareReload(tc.testName, doc)
+}
