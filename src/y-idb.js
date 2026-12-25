@@ -1092,6 +1092,12 @@ export class IndexeddbPersistence extends Observable {
           this._baseBytes = rows[0].byteLength
           this._deltaBytes = rows.reduce((bytes, row) => bytes + row.byteLength, -this._baseBytes)
         }
+        // The updates buffered so far are part of the state encoded here.
+        // Once it has committed they need no row of their own; until then
+        // they stay buffered for the writers that may have to do without
+        // hydration (an abort, pagehide, destroy()).
+        /** @type {Set<Uint8Array>|null} */
+        let covered = this._pendingUpdates.length > 0 ? new Set(this._pendingUpdates) : null
         const initUpdate = encodeUnstoredState(doc, rows)
         if (initUpdate !== null) {
           // Use the raw request instead of the lib0 promise wrapper: the
@@ -1122,6 +1128,13 @@ export class IndexeddbPersistence extends Observable {
         tx.oncomplete = () => {
           hydrationTxState = 'complete'
           this._initialStatePending = false
+          if (covered !== null) {
+            // By identity: a flush or page-hide write may have taken some of
+            // them meanwhile, or put them back behind newer entries.
+            const written = covered
+            covered = null
+            this._pendingUpdates = this._pendingUpdates.filter(update => !written.has(update))
+          }
           if (deferredError !== null) {
             const { err } = deferredError
             deferredError = null
@@ -1131,6 +1144,7 @@ export class IndexeddbPersistence extends Observable {
         }
         tx.onabort = () => {
           hydrationTxState = 'aborted'
+          covered = null
           this._requeueInitialState()
           // Report the chain's failure if it already rejected (a failed
           // request), else what aborted the transaction (e.g. a commit-time
