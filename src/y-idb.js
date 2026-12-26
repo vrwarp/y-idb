@@ -1410,6 +1410,13 @@ export class IndexeddbPersistence extends Observable {
     }
     if (typeof addEventListener !== 'undefined') {
       addEventListener('pagehide', this._unloadListener)
+      // WebKit discards a transaction opened during pagehide, committed or
+      // not: it has yet to start when the page goes. One opened here is kept,
+      // but only if it is opened at once: pagehide can follow within some 10
+      // ms, about what a runner takes to be granted a Web Lock. The page may
+      // also stay (the user cancels, or the link is a download); it lives on
+      // like one that was only hidden. Safari on iOS does not fire this event.
+      addEventListener('beforeunload', this._unloadListener)
     }
     if (typeof document !== 'undefined') {
       /**
@@ -1421,15 +1428,15 @@ export class IndexeddbPersistence extends Observable {
        * @type {(() => Promise<void>)|null}
        */
       let queuedWrite = null
-      const queueWrite = () => {
-        if (queuedWrite === null) {
+      this._visibilityListener = () => {
+        if (document.visibilityState === 'hidden' && queuedWrite === null) {
           // Nothing buffered and no write that is still waiting for the runner
           // or could fail and hand its batch back: don't queue a job (closures
           // and promises, and a lock request with a mutex runner) that finds
           // nothing to write. An app with a provider per subdocument would
           // queue one for every idle provider on every tab switch.
           if (this._pendingUpdates.length === 0 && !this._writing && this._unloadWrites.size === 0) return
-          // Unlike pagehide, these events can wait for the transactionRunner
+          // Unlike pagehide, a tab switch can wait for the transactionRunner
           // (without one this still writes synchronously). The updates stay
           // buffered until the write starts, so a pagehide that fires while
           // the runner is busy still writes them itself. A write the runner
@@ -1452,21 +1459,7 @@ export class IndexeddbPersistence extends Observable {
           })
         }
       }
-      this._visibilityListener = () => {
-        if (document.visibilityState === 'hidden') queueWrite()
-      }
       document.addEventListener('visibilitychange', this._visibilityListener)
-      /**
-       * WebKit discards a transaction opened during pagehide, committed or
-       * not: it has yet to start when the page goes. One opened before the
-       * navigation begins is kept. The page may also stay (the user cancels,
-       * or the link is a download), so this write takes its turn in the
-       * transactionRunner. Safari on iOS does not fire beforeunload.
-       */
-      this._beforeUnloadListener = queueWrite
-      if (typeof addEventListener !== 'undefined') {
-        addEventListener('beforeunload', this._beforeUnloadListener)
-      }
     }
   }
 
@@ -1913,12 +1906,10 @@ export class IndexeddbPersistence extends Observable {
     this._destroyed = true
     if (typeof addEventListener !== 'undefined') {
       removeEventListener('pagehide', this._unloadListener)
+      removeEventListener('beforeunload', this._unloadListener)
     }
     if (typeof document !== 'undefined' && this._visibilityListener) {
       document.removeEventListener('visibilitychange', this._visibilityListener)
-      if (typeof addEventListener !== 'undefined') {
-        removeEventListener('beforeunload', /** @type {() => void} */ (this._beforeUnloadListener))
-      }
     }
 
     // Wait for an in-flight flush and any page-hide writes to settle before

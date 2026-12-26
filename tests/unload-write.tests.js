@@ -367,9 +367,9 @@ export const testWritesWithoutCommitSupport = async tc => {
 
 /**
  * WebKit discards a transaction opened during 'pagehide' even when it is
- * committed, so the buffer has to be written on 'beforeunload'. The page may
- * stay after that event: the write waits for the transactionRunner, and later
- * edits are written as usual.
+ * committed, so the buffer has to be written on 'beforeunload', and within the
+ * event: pagehide can follow before a runner is granted its lock. The page may
+ * also stay after that event, so later edits are written as usual.
  *
  * @param {t.TestCase} tc
  */
@@ -377,21 +377,25 @@ export const testBeforeUnloadWritesTheBuffer = async tc => {
   await clearDocument(tc.testName)
   await withPageLifecycle(async (_hidePage, fire) => {
     const doc = new Y.Doc()
-    let runs = 0
+    let granted = Promise.resolve()
     const persistence = new IndexeddbPersistence(tc.testName, doc, {
       writeDebounceMs: 1000,
-      transactionRunner: work => { runs++; return work() }
+      transactionRunner: work => granted.then(work)
     })
     await persistence.whenSynced
     const writes = trackUpdateWrites(persistence)
     fire('beforeunload')
     t.assert(writes.length === 0, 'nothing buffered, nothing to write')
 
-    const runsBefore = runs
+    /** @type {() => void} */
+    let release = () => {}
+    granted = new Promise(resolve => { release = resolve })
     doc.getArray('t').insert(0, ['edit'])
     fire('beforeunload')
-    t.assert(writes.length === 1, 'the buffered edit must be written during beforeunload')
-    t.assert(runs === runsBefore + 1, 'the write must go through the transactionRunner')
+    t.assert(writes.length === 1, 'the edit must be written within the event, without waiting for the runner')
+    fire('pagehide')
+    t.assert(writes.length === 1, 'pagehide must not write it again')
+    release()
     // The navigation was cancelled.
     doc.getArray('t').insert(1, ['later'])
     await persistence.flush()
