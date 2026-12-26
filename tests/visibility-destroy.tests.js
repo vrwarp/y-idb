@@ -15,6 +15,7 @@
 import * as Y from 'yjs'
 import { IndexeddbPersistence, clearDocument, readSnapshot } from '../src/y-idb.js'
 import * as t from 'lib0/testing.js'
+import { failTransaction } from './fail-transaction.js'
 
 /**
  * Swaps in listener-capturing lifecycle globals for the duration of `fn`, so
@@ -140,7 +141,7 @@ const trackUpdateWrites = (persistence, { abortNth = 0 } = {}) => {
       writes.push(entry)
       if (writes.length === abortNth) {
         queueMicrotask(() => {
-          try { tx.abort() } catch (e) {}
+          try { failTransaction(tx) } catch (e) {}
         })
       }
     }

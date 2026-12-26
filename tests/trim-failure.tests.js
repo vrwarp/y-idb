@@ -24,6 +24,7 @@ import * as Y from 'yjs'
 import * as idb from 'lib0/indexeddb'
 import { IndexeddbPersistence, clearDocument, storeState, readSnapshot, PREFERRED_TRIM_SIZE } from '../src/y-idb.js'
 import * as t from 'lib0/testing.js'
+import { failTransaction } from './fail-transaction.js'
 
 /**
  * Rows a row-count trim leaves room for; seeded so the first flush crosses
@@ -167,7 +168,7 @@ const withInstrumentedClock = async fn => {
           setImmediate(() => {
             if (!d.aborted && d.requests.every(r => r.readyState === 'done')) {
               d.aborted = true
-              try { tx.abort() } catch (e) {}
+              try { failTransaction(tx) } catch (e) {}
             }
           })
         })

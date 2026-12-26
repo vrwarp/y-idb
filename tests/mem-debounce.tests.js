@@ -8,6 +8,7 @@
 import * as Y from 'yjs'
 import { IndexeddbPersistence, clearDocument, readSnapshot } from '../src/y-idb.js'
 import * as t from 'lib0/testing.js'
+import { failTransaction } from './fail-transaction.js'
 
 /**
  * @param {IndexeddbPersistence} provider
@@ -78,7 +79,7 @@ export const testMergedBatchSurvivesAFailedFlush = async tc => {
     const tx = transaction.apply(db, /** @type {any} */ (args))
     if (aborted++ === 0) {
       db.transaction = transaction
-      queueMicrotask(() => tx.abort())
+      queueMicrotask(() => failTransaction(tx))
     }
     return tx
   }

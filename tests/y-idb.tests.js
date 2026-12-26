@@ -10,6 +10,7 @@ import { runBasicExample } from '../examples/basic.js'
 import { runDebounceExample } from '../examples/debounce.js'
 import { runErrorHandlingExample } from '../examples/error-handling.js'
 import { runDurabilityExample } from '../examples/durability.js'
+import { failTransaction } from './fail-transaction.js'
 
 /**
  * @param {t.TestCase} tc
@@ -850,7 +851,7 @@ export const testAbortedFlushDoesNotLeakRejections = async tc => {
       // Abort on a microtask: after _flush queued its add() requests
       // synchronously, before any of them has executed.
       queueMicrotask(() => {
-        try { tx.abort() } catch (e) {}
+        try { failTransaction(tx) } catch (e) {}
       })
     }
     return tx
@@ -903,7 +904,7 @@ export const testAbortedFlushHandledOnce = async tc => {
       // Abort while all three add() requests are still pending so that three
       // bubbling request error events reach the transaction before 'abort'.
       queueMicrotask(() => {
-        try { tx.abort() } catch (e) {}
+        try { failTransaction(tx) } catch (e) {}
       })
     }
     return tx
@@ -968,7 +969,7 @@ export const testDestroyPersistsFailedInflightFlush = async tc => {
   t.assert(persistence._writing, 'flush should be in flight')
   const destroyPromise = persistence.destroy()
   // Fail the in-flight flush after destroy snapshotted the pending queue
-  flushTx.abort()
+  failTransaction(flushTx)
   await destroyPromise
 
   // The update must have been persisted by destroy's final write

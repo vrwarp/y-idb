@@ -18,6 +18,7 @@ import * as Y from 'yjs'
 import { IndexeddbPersistence, clearDocument } from '../src/y-idb.js'
 import * as t from 'lib0/testing.js'
 import * as promise from 'lib0/promise.js'
+import { failTransaction } from './fail-transaction.js'
 
 /**
  * Observes every transaction opened on the database `dbName` and records a
@@ -349,7 +350,7 @@ export const testRunnerDeadlineThenFlushAbortCountsAsOneFailure = async tc => {
   expireDeadline(new Error('transactionRunner deadline exceeded'))
   await promise.wait(0)
   // ... and the stalled transaction then fails.
-  try { flushTxs.txs[0].abort() } catch (e) { /* already concluded */ }
+  try { failTransaction(flushTxs.txs[0]) } catch (e) { /* already concluded */ }
   await flushTxs.settled[0]
   await blocker.release()
 
@@ -543,7 +544,7 @@ export const testWatchdogRunnerResolvingEarlyDestroyPersistsFailedFlush = async 
   t.assert(flushTxs.txs.length === 1, 'flush transaction should be in flight')
   const destroyed = persistence.destroy()
   // The in-flight flush fails after destroy() was called.
-  try { flushTxs.txs[0].abort() } catch (e) { /* already concluded */ }
+  try { failTransaction(flushTxs.txs[0]) } catch (e) { /* already concluded */ }
   await destroyed
 
   const doc2 = new Y.Doc()

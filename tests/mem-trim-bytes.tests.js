@@ -10,6 +10,7 @@ import * as Y from 'yjs'
 import { IndexeddbPersistence, PREFERRED_TRIM_SIZE, clearDocument, readSnapshot } from '../src/y-idb.js'
 import * as t from 'lib0/testing.js'
 import * as promise from 'lib0/promise.js'
+import { failTransaction } from './fail-transaction.js'
 
 /**
  * @param {IndexeddbPersistence} provider
@@ -196,7 +197,7 @@ export const testAbortedByteTrimIsRearmed = async tc => {
   const transaction = db.transaction
   db.transaction = /** @type {any} */ (/** @type {any} */ ...args) => {
     const tx = transaction.apply(db, /** @type {any} */ (args))
-    tx.abort()
+    failTransaction(tx)
     return tx
   }
   clearTimeout(/** @type {any} */ (provider._storeTimeoutId))

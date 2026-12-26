@@ -13,13 +13,14 @@ import * as Y from 'yjs'
 import { IndexeddbPersistence, clearDocument, readSnapshot } from '../src/y-idb.js'
 import * as t from 'lib0/testing.js'
 import * as promise from 'lib0/promise.js'
+import { failTransaction } from './fail-transaction.js'
 
 /**
  * Swaps in listener-capturing lifecycle globals for the duration of `fn`, so
  * the test can make the page hidden the way a browser does (the node harness
  * installs no-op stubs). Providers must be constructed inside `fn`.
  *
- * @param {(hidePage: () => void) => Promise<void>} fn
+ * @param {(hidePage: () => void, fire: (type: string) => void) => Promise<void>} fn
  */
 const withPageLifecycle = async fn => {
   const g = /** @type {any} */ (globalThis)
@@ -40,12 +41,16 @@ const withPageLifecycle = async fn => {
   g.addEventListener = add
   g.removeEventListener = remove
   g.document = fakeDocument
+  const fire = (/** @type {string} */ type) => {
+    for (const handler of (listeners.get(type) || []).slice()) handler()
+  }
   const hidePage = () => {
     fakeDocument.visibilityState = 'hidden'
-    for (const handler of (listeners.get('visibilitychange') || []).slice()) handler()
+    fire('visibilitychange')
   }
   try {
-    await fn(hidePage)
+    await fn(hidePage, fire)
+    t.assert(Array.from(listeners.values()).every(l => l.length === 0), 'destroy() must remove every page lifecycle listener')
   } finally {
     g.addEventListener = originalAdd
     g.removeEventListener = originalRemove
@@ -80,7 +85,7 @@ const trackUpdateWrites = (persistence, { abortFirst = false } = {}) => {
       writes.push(entry)
       if (abortFirst && writes.length === 1) {
         queueMicrotask(() => {
-          try { tx.abort() } catch (e) {}
+          try { failTransaction(tx) } catch (e) {}
         })
       }
     }
@@ -221,7 +226,7 @@ export const testPageHideWriteFailingAfterInFlightFlushIsRetried = async tc => {
     // Registered after the provider's oncomplete, so the flusher has already
     // gone idle when the page-hide write fails.
     flushWrite.tx.addEventListener('complete', () => {
-      try { pageHideWrite.tx.abort() } catch (e) {}
+      try { failTransaction(pageHideWrite.tx) } catch (e) {}
     })
 
     const persisted = await eventually(async () => (await readPersisted(tc.testName)).includes('second'), 2500)
@@ -260,6 +265,138 @@ export const testDestroyDuringFailedPageHideWriteKeepsEdit = async tc => {
 
     t.assert(writes.length > 0 && writes[0].committed === false, 'the first update write should have been aborted')
     t.compareArrays(await readPersisted(tc.testName), ['edit'], 'destroy() must persist the batch of the failed page-hide write')
+  })
+  await clearDocument(tc.testName)
+}
+
+/**
+ * Wraps commit() of every transaction opened from now on, recording those it
+ * was called on.
+ *
+ * @param {IndexeddbPersistence} persistence
+ * @return {Set<IDBTransaction>}
+ */
+const trackCommitCalls = persistence => {
+  const db = /** @type {IDBDatabase} */ (persistence.db)
+  const originalTransaction = db.transaction
+  /** @type {Set<IDBTransaction>} */
+  const committed = new Set()
+  // @ts-ignore
+  db.transaction = function (storeNames, mode, options) {
+    const tx = originalTransaction.call(this, storeNames, mode, options)
+    const commit = tx.commit
+    tx.commit = () => {
+      commit.call(tx)
+      committed.add(tx)
+    }
+    return tx
+  }
+  return committed
+}
+
+/**
+ * A page that is going away never receives the results of its requests, and
+ * without an explicit commit() the browser waits for that before committing:
+ * the edit is discarded. In Chromium every edit still buffered on a reload
+ * was lost.
+ *
+ * @param {t.TestCase} tc
+ */
+export const testPageHideWriteIsCommittedBeforeThePageIsGone = async tc => {
+  await clearDocument(tc.testName)
+  await withPageLifecycle(async (_hidePage, fire) => {
+    const doc = new Y.Doc()
+    const persistence = new IndexeddbPersistence(tc.testName, doc, { writeDebounceMs: 1000 })
+    await persistence.whenSynced
+    const commits = trackCommitCalls(persistence)
+    const writes = trackUpdateWrites(persistence)
+    doc.getArray('t').insert(0, ['edit'])
+    fire('pagehide')
+    // Synchronously: nothing of this page may run after the event.
+    t.assert(writes.length === 1 && commits.has(writes[0].tx), 'the page-hide write must be committed within the event')
+    await persistence.destroy()
+  })
+  await clearDocument(tc.testName)
+}
+
+/**
+ * The same for a flush under way when the page goes: by 'pagehide' its
+ * transaction is inactive and can no longer be committed, so the flush has
+ * to do it when it queues the batch.
+ *
+ * @param {t.TestCase} tc
+ */
+export const testFlushIsCommittedAsSoonAsItIsQueued = async tc => {
+  await clearDocument(tc.testName)
+  const doc = new Y.Doc()
+  const persistence = new IndexeddbPersistence(tc.testName, doc)
+  await persistence.whenSynced
+  await promise.wait(50)
+  const commits = trackCommitCalls(persistence)
+  const writes = trackUpdateWrites(persistence)
+  doc.getArray('t').insert(0, ['edit'])
+  await Promise.resolve()
+  t.assert(writes.length === 1 && commits.has(writes[0].tx), 'the flush must commit in the task that opened it')
+  await persistence.destroy()
+  await clearDocument(tc.testName)
+}
+
+/**
+ * IDBTransaction.commit() is missing before Safari 15.
+ *
+ * @param {t.TestCase} tc
+ */
+export const testWritesWithoutCommitSupport = async tc => {
+  await clearDocument(tc.testName)
+  const doc = new Y.Doc()
+  const persistence = new IndexeddbPersistence(tc.testName, doc)
+  await persistence.whenSynced
+  const db = /** @type {any} */ (persistence.db)
+  const originalTransaction = db.transaction
+  db.transaction = function (/** @type {Array<any>} */ ...args) {
+    const tx = originalTransaction.apply(this, args)
+    tx.commit = undefined
+    return tx
+  }
+  doc.getArray('t').insert(0, ['edit'])
+  await persistence.flush()
+  t.compareArrays(await readPersisted(tc.testName), ['edit'])
+  await persistence.destroy()
+  await clearDocument(tc.testName)
+}
+
+/**
+ * WebKit discards a transaction opened during 'pagehide' even when it is
+ * committed, so the buffer has to be written on 'beforeunload'. The page may
+ * stay after that event: the write waits for the transactionRunner, and later
+ * edits are written as usual.
+ *
+ * @param {t.TestCase} tc
+ */
+export const testBeforeUnloadWritesTheBuffer = async tc => {
+  await clearDocument(tc.testName)
+  await withPageLifecycle(async (_hidePage, fire) => {
+    const doc = new Y.Doc()
+    let runs = 0
+    const persistence = new IndexeddbPersistence(tc.testName, doc, {
+      writeDebounceMs: 1000,
+      transactionRunner: work => { runs++; return work() }
+    })
+    await persistence.whenSynced
+    const writes = trackUpdateWrites(persistence)
+    fire('beforeunload')
+    t.assert(writes.length === 0, 'nothing buffered, nothing to write')
+
+    const runsBefore = runs
+    doc.getArray('t').insert(0, ['edit'])
+    fire('beforeunload')
+    t.assert(writes.length === 1, 'the buffered edit must be written during beforeunload')
+    t.assert(runs === runsBefore + 1, 'the write must go through the transactionRunner')
+    // The navigation was cancelled.
+    doc.getArray('t').insert(1, ['later'])
+    await persistence.flush()
+    t.compareArrays(await readPersisted(tc.testName), ['edit', 'later'])
+    await persistence.destroy()
   })
   await clearDocument(tc.testName)
 }

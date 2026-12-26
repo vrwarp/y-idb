@@ -11,6 +11,7 @@
 import * as Y from 'yjs'
 import { IndexeddbPersistence, clearDocument } from '../src/y-idb.js'
 import * as t from 'lib0/testing.js'
+import { failTransaction } from './fail-transaction.js'
 
 /**
  * Upper bound used ONLY to detect a hang (a promise that never settles).
@@ -156,7 +157,7 @@ export const testFlushResolvesWhenErrorListenerThrows = async tc => {
     // now wait for that in-flight write.
     const flushed = persistence.flush()
     intercept.restore()
-    flushTx.abort()
+    failTransaction(flushTx)
     flushStatus = await settleWithin(flushed)
   } finally {
     intercept.restore()
@@ -197,7 +198,7 @@ export const testDestroyResolvesWhenErrorListenerThrows = async tc => {
     const flushTx = await intercept.next
     const destroyed = persistence.destroy()
     intercept.restore()
-    flushTx.abort()
+    failTransaction(flushTx)
     destroyStatus = await settleWithin(destroyed)
   } finally {
     intercept.restore()
@@ -242,7 +243,7 @@ export const testDestroyFinalWriteAbortResolvesWhenErrorListenerThrows = async t
     intercept.restore()
     // Abort once the only add has succeeded: no request is left pending, so
     // the transaction fires 'abort' alone — no bubbling request 'error'.
-    finalTx.addEventListener('success', () => finalTx.abort(), { capture: true })
+    finalTx.addEventListener('success', () => failTransaction(finalTx), { capture: true })
     destroyStatus = await settleWithin(destroyed)
   } finally {
     intercept.restore()
@@ -338,7 +339,7 @@ export const testThrowingErrorListenerDoesNotWedgeSerializingRunner = async tc =
     doc.getArray('t').insert(0, [1])
     const flushTx = await intercept.next
     intercept.restore()
-    flushTx.abort()
+    failTransaction(flushTx)
     setStatus = await settleWithin(persistence.set('after-failure', 'ok'))
     if (setStatus === 'resolved') {
       stored = await persistence.get('after-failure')
